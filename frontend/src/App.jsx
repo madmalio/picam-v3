@@ -17,7 +17,8 @@ import {
   Thermometer,
   Zap,
   Box,
-  EyeOff
+  EyeOff,
+  Search
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { clsx } from 'clsx';
@@ -29,28 +30,40 @@ const cn = (...inputs) => twMerge(clsx(inputs));
 // --- Constants ---
 const OPTIONS = {
   fps: [1, 12, 24, 25, 30, 48, 50, 60],
-  shutter: ['1/25', '1/30', '1/48', '1/50', '1/60', '1/96', '1/100', '1/120', '1/250', '1/500', '1/1000'],
+  shutter: ['45', '90', '120', '144', '172.8', '180', '216', '270', '360'],
   iso: [100, 200, 400, 800, 1600, 3200],
   wb: ['Auto', 'Daylight', 'Cloudy', 'Tungsten', 'Fluorescent', 'Incandescent', 'Manual'],
   kelvin: [2500, 3200, 4300, 5000, 5600, 6500, 7500, 10000],
   tint: ['-50', '-25', '0', '+25', '+50'],
   resolution: ['720p', '1080p'],
   recordResolution: ['720p', '1080p'],
-  codec: ['H.264 (HW)', 'ProRes (Experimental)', 'HEVC (Pi 5)'],
+  codec: ['H.264 (HW)'],
   bitrate: [10, 25, 50, 100],
   audioGain: [0, 25, 50, 75, 100],
   audioFormat: ['AAC', '32-bit Float'],
+  lowCutHz: [80, 100, 120],
+  humFilter: ['Off', '50Hz', '60Hz'],
   flicker: ['Off', '50Hz', '60Hz'],
   anamorphic: ['1.0x', '1.33x', '1.5x', '2.0x'],
-  lut: ['None', 'Rec.709', 'Film Log', 'Vivid'],
-  container: ['MP4', 'MKV']
+  container: ['MP4', 'MKV'],
+  overlayQuality: ['low', 'medium', 'high']
 };
 
-const getFpsOptions = (resolution) => {
-  if (resolution === '1080p') {
+const getFpsOptions = (recordResolution) => {
+  if (String(recordResolution).toLowerCase() === '1080p') {
     return OPTIONS.fps.filter((fps) => fps <= 30);
   }
   return OPTIONS.fps;
+};
+
+const getShutterDisplay = (settings, compact = false) => {
+  if (settings.shutterMode !== '180') {
+    const v = String(settings.shutter ?? '').trim();
+    return v.includes('/') ? v : `${v}°`;
+  }
+  const fps = Math.max(1, Number(settings.fps) || 24);
+  const den = Math.round(fps * 2);
+  return compact ? `180° 1/${den}` : `AUTO (180° 1/${den})`;
 };
 
 // --- Backend Bridge ---
@@ -64,6 +77,7 @@ const callBackend = async (method, ...args) => {
   const endpoints = {
     GetSystemStats: '/api/stats',
     GetAudioLevels: '/api/audio',
+    GetCameraStatus: '/api/camera/status',
     ListAudioDevices: '/api/audio/devices',
     GetWifiStatus: '/api/wifi/status',
     ScanWifiNetworks: '/api/wifi/scan',
@@ -178,30 +192,43 @@ const Histogram = memo(({ data = [] }) => {
   );
 });
 
-const VUMeter = memo(({ levels = [0, 0] }) => (
-  <div className="flex flex-col gap-1 w-full">
-    {levels.map((level, i) => (
-      <div key={i} className="h-1.5 bg-zinc-900 rounded-full overflow-hidden flex gap-0.5 p-[1px] relative">
-        <motion.div 
-          initial={false}
-          animate={{ width: `${level * 100}%` }}
-          transition={{ type: "spring", damping: 15, stiffness: 200 }}
-          className={cn(
-            "h-full rounded-full transition-colors",
-            level > 0.9 ? "bg-red-500" : level > 0.7 ? "bg-yellow-500" : "bg-green-500"
-          )}
-        />
+const VUMeter = memo(({ levels = [0, 0] }) => {
+  const peak = Math.max(...levels, 0);
+  const clip = peak > 0.95;
+  const nearClip = peak > 0.85 && !clip;
+  return (
+    <div className="flex flex-col gap-1 w-full">
+      {levels.map((level, i) => (
+        <div key={i} className="h-1.5 bg-zinc-900 rounded-full overflow-hidden flex gap-0.5 p-[1px] relative">
+          <motion.div 
+            initial={false}
+            animate={{ width: `${level * 100}%` }}
+            transition={{ type: "spring", damping: 15, stiffness: 200 }}
+            className={cn(
+              "h-full rounded-full transition-colors",
+              level > 0.9 ? "bg-red-500" : level > 0.7 ? "bg-yellow-500" : "bg-green-500"
+            )}
+          />
+        </div>
+      ))}
+      <div className="flex justify-end pt-1">
+        <span className={cn("text-[10px] font-black uppercase tracking-widest", clip ? "text-red-400" : nearClip ? "text-amber-400" : "text-zinc-500")}>{clip ? 'Clip' : nearClip ? 'Hot' : 'Safe'}</span>
       </div>
-    ))}
-  </div>
-));
+    </div>
+  );
+});
 
 const LivePreview = memo(({ isRecording, settings, orientation }) => {
   const [error, setError] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const [frameTick, setFrameTick] = useState(0);
   const videoRef = React.useRef(null);
   const requiresProcessedPreview = true;
-  const streamUrl = isWails ? "http://localhost:8080/stream" : `${window.location.origin}/stream`;
+  const frameBaseUrl = isWails ? "http://localhost:8080/frame.jpg" : `${window.location.origin}/frame.jpg`;
+  const frameUrl = `${frameBaseUrl}?t=${frameTick}`;
+  const anamorphicScale = Math.max(1, parseFloat(String(settings.anamorphic || '1.0').replace('x', '')) || 1);
+  const focusZoomScale = settings.focusZoom ? 2 : 1;
+  const previewTransform = `scale(${focusZoomScale}) scaleX(${anamorphicScale})`;
 
   const webrtcBase = useMemo(() => {
     const host = window.location.hostname || 'localhost';
@@ -313,19 +340,28 @@ const LivePreview = memo(({ isRecording, settings, orientation }) => {
     }
   }, [error]);
 
+  useEffect(() => {
+    if (!requiresProcessedPreview) return;
+    const interval = setInterval(() => {
+      setFrameTick((t) => t + 1);
+    }, 100);
+    return () => clearInterval(interval);
+  }, [requiresProcessedPreview]);
+
   return (
     <div className="relative w-full h-full bg-zinc-950 flex items-center justify-center overflow-hidden">
       {!error ? (
         <div className="relative max-w-full max-h-full flex items-center justify-center">
           {requiresProcessedPreview ? (
             <img
-              key={`mjpeg-${retryCount}`}
-              src={streamUrl}
+              key={`frame-${retryCount}`}
+              src={frameUrl}
               className={cn(
                 "max-w-full max-h-full object-contain transition-all duration-300",
                 settings.peaking && "brightness-110 contrast-125",
                 (settings.peaking && settings.peakingMono) && "saturate-0"
               )}
+              style={{ transform: previewTransform, transformOrigin: '50% 50%' }}
               onError={() => setError(true)}
               alt="Camera Feed"
             />
@@ -336,6 +372,7 @@ const LivePreview = memo(({ isRecording, settings, orientation }) => {
               muted
               playsInline
               className="max-w-full max-h-full object-contain transition-all duration-300"
+              style={{ transform: previewTransform, transformOrigin: '50% 50%' }}
             />
           )}
 
@@ -362,10 +399,17 @@ const LivePreview = memo(({ isRecording, settings, orientation }) => {
         <div className="absolute inset-0 border-[6px] border-red-600/40 pointer-events-none animate-pulse z-20" />
       )}
 
+      {settings.focusZoom && (
+        <div className="absolute inset-0 pointer-events-none z-20 flex items-center justify-center">
+          <div className="w-28 h-20 border border-cyan-300/80 rounded-sm shadow-[0_0_10px_rgba(34,211,238,0.35)]" />
+          <div className="absolute top-3 right-3 px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-300/40 text-[10px] font-black tracking-widest text-cyan-200">2X FOCUS</div>
+        </div>
+      )}
+
       {settings.falseColor && (
         <div className={cn(
-          "absolute top-20 flex flex-col gap-0.5 z-30 opacity-80",
-          orientation === 'landscape' ? "left-24" : "right-20"
+          "absolute flex flex-col gap-0.5 z-30 opacity-80",
+          orientation === 'landscape' ? "left-20 top-1/2 -translate-y-1/2" : "left-4 top-20"
         )}>
           {[
             { c: '#ff0000', l: '100 - CLIP' },
@@ -391,6 +435,8 @@ const MediaGallery = () => {
   const [loading, setLoading] = useState(true);
   const [selectedFile, setSelectedFile] = useState(null);
   const [fileToDelete, setFileToDelete] = useState(null);
+  const [multiSelect, setMultiSelect] = useState(false);
+  const [selectedNames, setSelectedNames] = useState([]);
 
   const refreshFiles = useCallback(() => {
     callBackend('ListCaptures')
@@ -408,14 +454,76 @@ const MediaGallery = () => {
     refreshFiles();
   }, [refreshFiles]);
 
+  const toggleSelectedName = useCallback((name) => {
+    setSelectedNames((prev) => prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name]);
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    setSelectedNames([]);
+  }, []);
+
+  const selectedTotalBytes = useMemo(() => {
+    if (selectedNames.length === 0) return 0;
+    const selectedSet = new Set(selectedNames);
+    return files.reduce((sum, f) => selectedSet.has(f.name) ? sum + (Number(f.size) || 0) : sum, 0);
+  }, [files, selectedNames]);
+
   const confirmDelete = () => {
     if (!fileToDelete) return;
-    callBackend('DeleteCapture', fileToDelete.name).then(() => {
-      if (selectedFile?.name === fileToDelete.name) setSelectedFile(null);
+    const targets = Array.isArray(fileToDelete.files) ? fileToDelete.files : [];
+    if (targets.length === 0) {
       setFileToDelete(null);
-      refreshFiles();
-    });
+      return;
+    }
+    Promise.all(targets.map((name) => callBackend('DeleteCapture', name)))
+      .then(() => {
+        if (selectedFile?.name && targets.includes(selectedFile.name)) setSelectedFile(null);
+        setFileToDelete(null);
+        setSelectedNames((prev) => prev.filter((name) => !targets.includes(name)));
+        refreshFiles();
+      })
+      .catch(() => {
+        toast.error('Failed deleting one or more clips.');
+        setFileToDelete(null);
+      });
   };
+
+  const downloadSelected = useCallback(() => {
+    if (selectedNames.length === 0) return;
+    if (selectedNames.length === 1) {
+      const only = selectedNames[0];
+      const a = document.createElement('a');
+      a.href = `/captures/${only}`;
+      a.download = only;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast.success('Download started.');
+      return;
+    }
+
+    fetch('/api/captures/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files: selectedNames })
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error('zip download failed');
+        const blob = await res.blob();
+        const link = document.createElement('a');
+        const objectUrl = URL.createObjectURL(blob);
+        link.href = objectUrl;
+        link.download = `PiCam_Captures_${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.zip`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(objectUrl);
+        toast.success(`Downloaded zip with ${selectedNames.length} clips.`);
+      })
+      .catch(() => {
+        toast.error('Failed to download zip.');
+      });
+  }, [selectedNames]);
 
   const formatSize = (bytes) => {
     if (bytes === 0) return '0 B';
@@ -431,11 +539,62 @@ const MediaGallery = () => {
 
   return (
     <div className="relative h-full">
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <button
+          onClick={() => {
+            setMultiSelect((prev) => !prev);
+            setSelectedNames([]);
+          }}
+          className={cn("px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border", multiSelect ? "bg-accent-blue/20 border-accent-blue/40 text-blue-100" : "bg-zinc-900 border-zinc-700 text-zinc-300")}
+        >
+          {multiSelect ? 'Exit Multi-Select' : 'Multi-Select'}
+        </button>
+        {multiSelect && (
+          <>
+            <div className="text-xs uppercase font-bold tracking-widest text-zinc-400 px-2">{selectedNames.length} selected</div>
+            <div className="text-xs uppercase font-bold tracking-widest text-zinc-500 px-1">{formatSize(selectedTotalBytes)}</div>
+            <button
+              onClick={downloadSelected}
+              disabled={selectedNames.length === 0}
+              className="px-3 py-2 rounded-lg bg-accent-blue text-white text-xs font-bold uppercase tracking-wider disabled:opacity-40"
+            >
+              {selectedNames.length > 1 ? 'Download Zip' : 'Download Selected'}
+            </button>
+            <button
+              onClick={() => setSelectedNames(files.map((f) => f.name))}
+              disabled={files.length === 0}
+              className="px-3 py-2 rounded-lg bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-bold uppercase tracking-wider disabled:opacity-40"
+            >
+              Select All
+            </button>
+            <button
+              onClick={clearSelection}
+              disabled={selectedNames.length === 0}
+              className="px-3 py-2 rounded-lg bg-zinc-800 border border-zinc-700 text-zinc-300 text-xs font-bold uppercase tracking-wider disabled:opacity-40"
+            >
+              Select None
+            </button>
+            <button
+              onClick={() => setFileToDelete({ files: selectedNames.slice() })}
+              disabled={selectedNames.length === 0}
+              className="px-3 py-2 rounded-lg bg-red-600/20 border border-red-500/30 text-red-300 text-xs font-bold uppercase tracking-wider disabled:opacity-40"
+            >
+              Delete Selected
+            </button>
+          </>
+        )}
+      </div>
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 pb-20">
         {files.map(file => (
           <div 
             key={file.name} 
-            onClick={() => setSelectedFile(file)}
+            onClick={() => {
+              if (multiSelect) {
+                toggleSelectedName(file.name);
+                return;
+              }
+              setSelectedFile(file);
+            }}
             className="glass rounded-2xl p-4 flex flex-col gap-3 group border border-white/5 cursor-pointer hover:border-accent-blue/30 transition-all"
           >
             <div className="aspect-video bg-zinc-900 rounded-xl flex items-center justify-center relative overflow-hidden">
@@ -450,18 +609,21 @@ const MediaGallery = () => {
                )}
                <div className="absolute inset-0 bg-black/20 group-hover:bg-transparent transition-colors" />
                <div className="absolute bottom-2 right-2 px-2 py-0.5 bg-black/60 rounded text-[10px] font-bold text-white uppercase tracking-tighter">{file.extension || 'MP4'}</div>
-            </div>
-            <div className="flex items-center justify-between">
-              <div className="flex flex-col min-w-0">
-                <span className="text-sm font-bold text-white truncate">{file.name}</span>
-                <span className="text-[10px] text-zinc-500 font-bold uppercase tracking-wider">{file.date} • {formatSize(file.size)}</span>
-              </div>
-              <button 
-                onClick={(e) => { e.stopPropagation(); setFileToDelete(file); }} 
-                className="p-2 text-zinc-600 hover:text-red-500 transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
+               {multiSelect && (
+                 <div className={cn("absolute top-2 left-2 w-5 h-5 rounded border-2 flex items-center justify-center text-[10px] font-black", selectedNames.includes(file.name) ? "bg-accent-blue border-accent-blue text-white" : "bg-black/50 border-white/50 text-transparent")}>✓</div>
+               )}
+             </div>
+             <div className="flex items-center justify-between">
+               <div className="flex flex-col min-w-0">
+                 <span className="text-sm font-bold text-white truncate">{file.name}</span>
+                 <span className="text-[10px] text-zinc-500 font-bold uppercase tracking-wider">{file.date} • {formatSize(file.size)}</span>
+               </div>
+               <button 
+                 onClick={(e) => { e.stopPropagation(); setFileToDelete({ files: [file.name] }); }} 
+                 className="p-2 text-zinc-600 hover:text-red-500 transition-colors"
+               >
+                 <X className="w-4 h-4" />
+               </button>
             </div>
           </div>
         ))}
@@ -482,7 +644,7 @@ const MediaGallery = () => {
               className="bg-zinc-900 border border-white/10 p-8 rounded-3xl max-w-sm w-full shadow-2xl"
             >
               <h3 className="text-lg font-bold text-white uppercase mb-2">Delete Clip?</h3>
-              <p className="text-sm text-zinc-400 mb-8">This action cannot be undone. Are you sure you want to delete <span className="text-white font-mono text-xs">{fileToDelete.name}</span>?</p>
+              <p className="text-sm text-zinc-400 mb-8">This action cannot be undone. Are you sure you want to delete {fileToDelete.files?.length > 1 ? <span className="text-white font-mono text-xs">{fileToDelete.files.length} clips</span> : <span className="text-white font-mono text-xs">{fileToDelete.files?.[0]}</span>}?</p>
               <div className="flex gap-4">
                 <button 
                   onClick={() => setFileToDelete(null)}
@@ -534,7 +696,7 @@ const MediaGallery = () => {
             
             <div className="h-24 flex items-center justify-center gap-8">
                <button 
-                 onClick={() => setFileToDelete(selectedFile)}
+                 onClick={() => setFileToDelete({ files: [selectedFile.name] })}
                  className="px-8 py-3 bg-red-600/10 border border-red-600/20 text-red-500 rounded-full font-bold uppercase text-xs hover:bg-red-600/20 transition-all"
                >
                  Delete Clip
@@ -580,6 +742,20 @@ const WifiIndicator = memo(({ wifiStatus }) => {
   );
 });
 
+const CameraBackendIndicator = memo(({ cameraStatus }) => {
+  const mode = (cameraStatus?.mode || 'unknown').toLowerCase();
+  const running = !!cameraStatus?.running;
+  const tone = mode === 'picamera2' ? 'text-emerald-400' : mode === 'placeholder' ? 'text-amber-400' : 'text-zinc-500';
+  const label = mode === 'picamera2' ? 'PICAM2' : mode === 'placeholder' ? 'MOCK' : 'N/A';
+
+  return (
+    <div className={cn('flex items-center gap-1.5', tone)} title={`Camera backend: ${mode} (${running ? 'running' : 'stopped'})`}>
+      <Camera className="w-4 h-4" />
+      <span className="text-[10px] font-black uppercase tracking-widest">{label}</span>
+    </div>
+  );
+});
+
 const CpuTempIndicator = memo(({ cpuTemp }) => {
   const temp = Number.isFinite(cpuTemp) ? cpuTemp : 0;
   const tone = temp >= 75 ? "text-red-400" : temp >= 65 ? "text-amber-400" : "text-zinc-300";
@@ -610,7 +786,24 @@ const Toggle = ({ active, onClick }) => (
 
 const QuickPicker = ({ activeQuickSetting, settings, setSettings, setActiveQuickSetting, position, dynamicOptions = {} }) => {
   if (!activeQuickSetting) return null;
-  const options = dynamicOptions[activeQuickSetting.id] || (activeQuickSetting.id === 'fps' ? getFpsOptions(settings.resolution) : OPTIONS[activeQuickSetting.id]);
+  const options = dynamicOptions[activeQuickSetting.id] || (activeQuickSetting.id === 'fps' ? getFpsOptions(settings.recordResolution) : OPTIONS[activeQuickSetting.id]);
+  const formatOverlayQualityLabel = (value) => {
+    const s = String(value || '');
+    return `${s.charAt(0).toUpperCase()}${s.slice(1).toLowerCase()}`;
+  };
+  const measureLabel = (item) => {
+    if (typeof item === 'object' && item !== null && Object.prototype.hasOwnProperty.call(item, 'label')) return String(item.label);
+    if (activeQuickSetting.id === 'overlayQuality') return formatOverlayQualityLabel(item);
+    if (typeof item === 'number' && activeQuickSetting.id === 'bitrate') return `${item}M`;
+    if (typeof item === 'number' && activeQuickSetting.id === 'kelvin') return `${item}K`;
+    if (typeof item === 'number' && activeQuickSetting.id === 'audioGain') return `${item}%`;
+    if (typeof item === 'number' && activeQuickSetting.id === 'lowCutHz') return `${item}Hz`;
+    return String(item);
+  };
+  const longest = Math.max(0, ...(options || []).map((item) => measureLabel(item).length));
+  const pickerWidth = Math.max(132, Math.min(220, 72 + longest * 7));
+  const leftPx = position?.left ?? (window.innerWidth / 2);
+  const clampedLeft = Math.max(8, Math.min(leftPx, window.innerWidth - pickerWidth - 8));
 
   return (
     <>
@@ -619,12 +812,12 @@ const QuickPicker = ({ activeQuickSetting, settings, setSettings, setActiveQuick
         initial={{ opacity: 0, scale: 0.95, y: -10 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95, y: -10 }}
-        style={{ left: position?.left || '50%', top: position?.bottom ? position.bottom + 8 : '20%', transform: position ? 'none' : 'translateX(-50%)' }}
-        className={cn("absolute z-[70] p-1 glass rounded-2xl flex flex-col overflow-hidden shadow-2xl min-w-[120px] max-h-[60vh]", !position && "left-1/2 -translate-x-1/2")}
+        style={{ left: position ? `${clampedLeft}px` : '50%', top: position?.bottom ? position.bottom + 8 : '20%', transform: position ? 'none' : 'translateX(-50%)', width: `${pickerWidth}px` }}
+        className={cn("absolute z-[70] p-1 glass rounded-xl flex flex-col overflow-hidden shadow-2xl max-h-[52vh]", !position && "left-1/2 -translate-x-1/2")}
       >
         <div className="flex-1 flex flex-col gap-1 px-1 py-1 overflow-y-auto no-scrollbar">
           {activeQuickSetting.id === 'kelvin' && (
-            <button onClick={() => setActiveQuickSetting({ id: 'wb', position })} className="px-4 h-10 rounded-xl text-xs font-black uppercase transition-all shrink-0 text-left flex items-center gap-2 text-accent-blue hover:bg-accent-blue/10 mb-1 border-b border-white/5">← Back to Presets</button>
+            <button onClick={() => setActiveQuickSetting({ id: 'wb', position })} className="px-3 h-9 rounded-lg text-[11px] font-black uppercase transition-all shrink-0 text-left flex items-center gap-2 text-accent-blue hover:bg-accent-blue/10 mb-1 border-b border-white/5">← Back to Presets</button>
           )}
           {options?.map((item) => {
             const val = typeof item === 'object' && item !== null && Object.prototype.hasOwnProperty.call(item, 'value') ? item.value : item;
@@ -641,10 +834,9 @@ const QuickPicker = ({ activeQuickSetting, settings, setSettings, setActiveQuick
                   setActiveQuickSetting(null);
                 }
               }}
-              className={cn("px-4 h-10 rounded-xl text-sm font-bold transition-all shrink-0 text-left flex items-center justify-between", settings[activeQuickSetting.id] === val ? "bg-accent-blue text-white shadow-lg shadow-accent-blue/30" : "text-zinc-400 hover:text-white hover:bg-zinc-800")}
+              className={cn("px-3 h-9 rounded-lg text-xs font-bold transition-all shrink-0 text-left flex items-center justify-between", settings[activeQuickSetting.id] === val ? "bg-accent-blue text-white shadow-lg shadow-accent-blue/30" : "text-zinc-400 hover:text-white hover:bg-zinc-800")}
             >
-              <span>{typeof val === 'number' && activeQuickSetting.id === 'bitrate' ? `${val}M` : typeof val === 'number' && activeQuickSetting.id === 'kelvin' ? `${val}K` : typeof val === 'number' && activeQuickSetting.id === 'audioGain' ? `${val}%` : label}</span>
-              {settings[activeQuickSetting.id] === val && <div className="w-1.5 h-1.5 rounded-full bg-white" />}
+              <span className="min-w-0 truncate" title={String(activeQuickSetting.id === 'overlayQuality' ? formatOverlayQualityLabel(label) : typeof val === 'number' && activeQuickSetting.id === 'bitrate' ? `${val}M` : typeof val === 'number' && activeQuickSetting.id === 'kelvin' ? `${val}K` : typeof val === 'number' && activeQuickSetting.id === 'audioGain' ? `${val}%` : typeof val === 'number' && activeQuickSetting.id === 'lowCutHz' ? `${val}Hz` : label)}>{activeQuickSetting.id === 'overlayQuality' ? formatOverlayQualityLabel(label) : typeof val === 'number' && activeQuickSetting.id === 'bitrate' ? `${val}M` : typeof val === 'number' && activeQuickSetting.id === 'kelvin' ? `${val}K` : typeof val === 'number' && activeQuickSetting.id === 'audioGain' ? `${val}%` : typeof val === 'number' && activeQuickSetting.id === 'lowCutHz' ? `${val}Hz` : label}</span>
             </button>
             );
           })}
@@ -665,6 +857,10 @@ const SettingsOverlay = ({
   const [showWifiPassword, setShowWifiPassword] = useState(false);
   const [showHotspotPassword, setShowHotspotPassword] = useState(false);
   const [streamProtocol, setStreamProtocol] = useState('webrtc');
+  const audioStatus = systemStats.audioStatus || {};
+  const audioSignal = !!audioStatus.signalPresent;
+  const audioCapturing = !!audioStatus.capturing;
+  const audioEnabled = !!audioStatus.enabled;
 
   return (
     <motion.div initial={{ opacity: 0, y: orientation === 'landscape' ? 0 : 100, scale: orientation === 'landscape' ? 1.05 : 1 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: orientation === 'landscape' ? 0 : 100, scale: orientation === 'landscape' ? 1.05 : 1 }} transition={{ type: "spring", damping: 25, stiffness: 200 }} className="absolute inset-0 z-50 bg-zinc-950 flex flex-col md:rounded-t-3xl overflow-hidden border-t border-zinc-800">
@@ -689,7 +885,7 @@ const SettingsOverlay = ({
                     <h3 className="telemetry-label mb-2 text-accent-blue">Exposure Control</h3>
                     <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-between"><span className="text-sm font-medium">180° Shutter Rule</span><Toggle active={settings.shutterMode === '180'} onClick={() => updateSetting('shutterMode', settings.shutterMode === '180' ? 'manual' : '180')} /></div>
                     <SettingsOption label="ISO (Analog Gain)" value={settings.iso} onClick={() => setActiveQuickSetting({ id: 'iso' })} active />
-                    <SettingsOption label="Shutter Speed" value={settings.shutterMode === '180' ? 'AUTO (180°)' : settings.shutter} onClick={() => settings.shutterMode !== '180' && setActiveQuickSetting({ id: 'shutter' })} />
+                    <SettingsOption label="Shutter Speed" value={getShutterDisplay(settings)} onClick={() => settings.shutterMode !== '180' && setActiveQuickSetting({ id: 'shutter' })} />
                     <SettingsOption label="WB Preset" value={settings.wb} onClick={() => setActiveQuickSetting({ id: 'wb' })} active />
                     {settings.wb === 'Manual' && <SettingsOption label="Kelvin" value={`${settings.kelvin}K`} onClick={() => setActiveQuickSetting({ id: 'kelvin' })} active />}
                     <SettingsOption label="Tint" value={settings.tint} onClick={() => setActiveQuickSetting({ id: 'tint' })} />
@@ -707,16 +903,27 @@ const SettingsOverlay = ({
               {activeTab === 'audio' && (
                 <div className="space-y-8 max-w-2xl">
                   <h3 className="telemetry-label mb-2 text-accent-blue">Audio Configuration</h3>
+                  <div className="flex items-center gap-2">
+                    <div className={cn("px-2 py-1 rounded text-[10px] font-bold uppercase tracking-widest border", audioEnabled && audioCapturing ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" : "bg-zinc-800 text-zinc-400 border-zinc-700")}>{audioEnabled && audioCapturing ? 'Input Active' : 'Input Idle'}</div>
+                    <div className={cn("px-2 py-1 rounded text-[10px] font-bold uppercase tracking-widest border", audioSignal ? "bg-accent-blue/20 text-blue-100 border-accent-blue/40" : "bg-zinc-800 text-zinc-400 border-zinc-700")}>{audioSignal ? 'Signal Present' : 'No Signal'}</div>
+                  </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-between"><span className="text-sm font-medium text-white">Record Audio (USB)</span><Toggle active={!!settings.audioEnabled} onClick={() => updateSetting('audioEnabled', !settings.audioEnabled)} /></div>
                     <SettingsOption label="Input Gain" value={`${settings.audioGain}%`} onClick={() => setActiveQuickSetting({ id: 'audioGain' })} active />
                     <SettingsOption label="Audio Format" value={settings.audioFormat || 'AAC'} onClick={() => setActiveQuickSetting({ id: 'audioFormat' })} active />
+                    <SettingsOption label="Hum Filter" value={settings.humFilter || 'Off'} onClick={() => setActiveQuickSetting({ id: 'humFilter' })} active />
+                    <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-between"><span className="text-sm font-medium text-white">Hum Harmonics</span><Toggle active={!!settings.humHarmonics} onClick={() => updateSetting('humHarmonics', !settings.humHarmonics)} /></div>
+                    {String(settings.audioFormat || '').toLowerCase() === '32-bit float' && (
+                      <div className="md:col-span-2 text-xs text-amber-300 font-semibold">
+                        32-bit Float requires MKV container. MP4 will be forced to MKV.
+                      </div>
+                    )}
                     <SettingsOption label="Input Source" value="USB Audio Device" />
                     <SettingsOption label="USB Device" value={settings.audioDevice || 'plughw:1,0'} onClick={() => setActiveQuickSetting({ id: 'audioDevice' })} active />
-                    <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-between"><span className="text-sm font-medium text-white">Phantom Power (+48V)</span><Toggle active={false} onClick={() => {}} /></div>
-                    <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-between"><span className="text-sm font-medium text-white">Low Cut Filter</span><Toggle active={true} onClick={() => {}} /></div>
+                    <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-between"><span className="text-sm font-medium text-white">Low Cut Filter</span><Toggle active={!!settings.lowCut} onClick={() => updateSetting('lowCut', !settings.lowCut)} /></div>
+                    <SettingsOption label="Low Cut Freq" value={`${settings.lowCutHz || 100}Hz`} onClick={() => setActiveQuickSetting({ id: 'lowCutHz' })} active={!!settings.lowCut} />
                   </div>
-                  <div className="mt-8 p-6 rounded-2xl bg-zinc-900 border border-zinc-800"><div className="flex items-center gap-4 mb-6"><Mic2 className="w-6 h-6 text-accent-blue" /><div><h4 className="font-bold uppercase tracking-tight">Level Monitor</h4><p className="text-xs text-zinc-500 font-bold uppercase tracking-wider">L/R Peak Meter</p></div></div><VUMeter levels={audioLevels} /></div>
+                  <div className="mt-8 p-6 rounded-2xl bg-zinc-900 border border-zinc-800"><div className="flex items-center gap-4 mb-6"><Mic2 className="w-6 h-6 text-accent-blue" /><div><h4 className="font-bold uppercase tracking-tight">Level Monitor</h4><p className="text-xs text-zinc-500 font-bold uppercase tracking-wider">L/R Peak Meter</p></div></div><VUMeter levels={audioLevels} /><div className="mt-3 text-[11px] text-zinc-500">Meter pauses while recording to avoid audio device contention.</div></div>
                 </div>
               )}
               {activeTab === 'recording' && (
@@ -754,6 +961,7 @@ const SettingsOverlay = ({
                       {[
                         { id: 'peaking', label: 'Focus Peaking', icon: Focus },
                         { id: 'peakingMono', label: 'Peaking Mono (B&W)', icon: Eye },
+                        { id: 'focusZoom', label: 'Focus Zoom (2x)', icon: Search },
                         { id: 'zebras', label: 'Exposure Zebras', icon: Activity },
                         { id: 'falseColor', label: 'False Color', icon: Box },
                         { id: 'histogram', label: 'Real-time Histogram', icon: SlidersHorizontal },
@@ -764,7 +972,7 @@ const SettingsOverlay = ({
                     </div>
                     <div className="space-y-4">
                       <h3 className="telemetry-label text-accent-blue">Monitor Logic</h3>
-                      <SettingsOption label="3D LUT" value={settings.lut} active />
+                      <SettingsOption label="Overlay Quality" value={`${(settings.overlayQuality || 'medium').charAt(0).toUpperCase()}${(settings.overlayQuality || 'medium').slice(1)}`} onClick={() => setActiveQuickSetting({ id: 'overlayQuality' })} active />
                       <SettingsOption label="Grid Guides" value="Rule of Thirds" />
                     </div>
                 </div>
@@ -931,7 +1139,7 @@ const SettingsOverlay = ({
 };
 
 const LandscapeLayout = memo(({ 
-  settings, setSettings, activeQuickSetting, setActiveQuickSetting, isRecording, toggleRecording, timecode, setActiveTab, setShowSettings, systemStats, audioLevels, compact, wifiStatus
+  settings, setSettings, activeQuickSetting, setActiveQuickSetting, isRecording, toggleRecording, timecode, setActiveTab, setShowSettings, systemStats, audioLevels, compact, wifiStatus, cameraStatus
 }) => {
   const diskFreeGB = (systemStats.diskFree / (1024 ** 3)).toFixed(1);
   const updateSetting = (key, val) => setSettings(prev => ({ ...prev, [key]: val }));
@@ -942,7 +1150,7 @@ const LandscapeLayout = memo(({
       <div className={cn("absolute top-0 inset-x-0 glass flex items-center justify-between z-20", compact ? "h-12 px-3" : "h-16 px-6")}>
         <div className="flex gap-4">
           <TelemetryItem label="FPS" value={settings.fps} active={!isMonitorMode && activeQuickSetting?.id === 'fps'} onClick={(pos) => !isMonitorMode && setActiveQuickSetting(activeQuickSetting?.id === 'fps' ? null : { id: 'fps', position: pos })} />
-          <TelemetryItem label="Shutter" value={settings.shutterMode === '180' ? 'AUTO (180°)' : settings.shutter} active={!isMonitorMode && activeQuickSetting?.id === 'shutter'} onClick={(pos) => !isMonitorMode && settings.shutterMode !== '180' && setActiveQuickSetting(activeQuickSetting?.id === 'shutter' ? null : { id: 'shutter', position: pos })} />
+          <TelemetryItem label="Shutter" value={getShutterDisplay(settings)} active={!isMonitorMode && activeQuickSetting?.id === 'shutter'} onClick={(pos) => !isMonitorMode && settings.shutterMode !== '180' && setActiveQuickSetting(activeQuickSetting?.id === 'shutter' ? null : { id: 'shutter', position: pos })} />
         </div>
         <div className="flex flex-col items-center">
           <span className={cn(compact ? "text-xl" : "text-2xl", "font-mono tracking-widest font-bold", isRecording ? "text-red-500" : "text-white")}>{timecode}</span>
@@ -958,6 +1166,7 @@ const LandscapeLayout = memo(({
         <LivePreview isRecording={isRecording} settings={settings} orientation="landscape" />
         {!isMonitorMode && <div className={cn("absolute w-12 flex flex-col", compact ? "left-3 top-16 bottom-16 gap-2" : "left-6 top-1/2 -translate-y-1/2 gap-4")}>
           <button onClick={() => updateSetting('peaking', !settings.peaking)} className={cn("p-3 glass rounded-xl btn-tactile transition-colors", settings.peaking ? "text-accent-blue border-accent-blue/40" : "text-white/60")}><Focus className="w-6 h-6" /></button>
+          <button onClick={() => updateSetting('focusZoom', !settings.focusZoom)} className={cn("p-3 glass rounded-xl btn-tactile transition-colors", settings.focusZoom ? "text-accent-blue border-accent-blue/40" : "text-white/60")}><Search className="w-6 h-6" /></button>
           <button onClick={() => updateSetting('zebras', !settings.zebras)} className={cn("p-3 glass rounded-xl btn-tactile transition-colors", settings.zebras ? "text-accent-blue border-accent-blue/40" : "text-white/60")}><Activity className="w-6 h-6" /></button>
           <button onClick={() => updateSetting('falseColor', !settings.falseColor)} className={cn("p-3 glass rounded-xl btn-tactile transition-colors", settings.falseColor ? "text-accent-blue border-accent-blue/40" : "text-white/60")}><Box className="w-6 h-6" /></button>
           <button onClick={() => updateSetting('histogram', !settings.histogram)} className={cn("p-3 glass rounded-xl btn-tactile transition-colors", settings.histogram ? "text-accent-blue border-accent-blue/40" : "text-white/60")}><SlidersHorizontal className="w-6 h-6" /></button>
@@ -969,14 +1178,14 @@ const LandscapeLayout = memo(({
             <button onClick={() => { setActiveTab('camera'); setShowSettings(true); }} className={cn(compact ? "p-2" : "p-4", "glass rounded-full btn-tactile flex items-center justify-center")}><Settings className={cn(compact ? "w-5 h-5" : "w-7 h-7", "text-white/80")} /></button>
         </div>
         {!compact && <div className="absolute bottom-6 left-1/2 -translate-x-1/2 w-96 h-12 glass rounded-lg flex items-center px-4 gap-4"><Mic2 className="w-4 h-4 text-zinc-500" /><VUMeter levels={audioLevels} /><span className="text-[10px] font-mono text-zinc-400 whitespace-nowrap">-12dB</span></div>}
-        {!compact && <div className="absolute bottom-6 right-8 flex items-center gap-4"><WifiIndicator wifiStatus={wifiStatus} /><CpuTempIndicator cpuTemp={systemStats.cpuTemp} /><div className="text-[10px] font-black uppercase tracking-widest text-zinc-300">{diskFreeGB}GB FREE</div></div>}
+        {!compact && <div className="absolute bottom-6 right-8 flex items-center gap-4"><CameraBackendIndicator cameraStatus={cameraStatus} /><WifiIndicator wifiStatus={wifiStatus} /><CpuTempIndicator cpuTemp={systemStats.cpuTemp} /><div className="text-[10px] font-black uppercase tracking-widest text-zinc-300">{diskFreeGB}GB FREE</div></div>}
       </div>
     </div>
   );
 });
 
 const PortraitLayout = memo(({ 
-  settings, setSettings, activeQuickSetting, setActiveQuickSetting, isRecording, toggleRecording, timecode, setActiveTab, setShowSettings, systemStats, audioLevels, wifiStatus
+  settings, setSettings, activeQuickSetting, setActiveQuickSetting, isRecording, toggleRecording, timecode, setActiveTab, setShowSettings, systemStats, audioLevels, wifiStatus, cameraStatus
 }) => {
   const diskFreeGB = (systemStats.diskFree / (1024 ** 3)).toFixed(1);
   const updateSetting = (key, val) => setSettings(prev => ({ ...prev, [key]: val }));
@@ -987,13 +1196,17 @@ const PortraitLayout = memo(({
       <div className="px-3 pt-4 pb-2 flex justify-between items-center bg-zinc-950 shrink-0">
         <CpuTempIndicator cpuTemp={systemStats.cpuTemp} />
         <div className="flex flex-col items-center"><span className={cn("text-xl font-mono font-bold tracking-wider leading-none", isRecording ? "text-red-500" : "text-white")}>{timecode}</span><div className="flex items-center gap-1 mt-1"><div className={cn("w-1.5 h-1.5 rounded-full", isRecording ? "bg-red-600 animate-pulse" : "bg-zinc-700")} /><span className="text-[8px] font-bold text-zinc-500 uppercase tracking-tighter">PREVIEW</span></div></div>
-        <WifiIndicator wifiStatus={wifiStatus} />
+        <div className="flex items-center gap-2">
+          <WifiIndicator wifiStatus={wifiStatus} />
+          <CameraBackendIndicator cameraStatus={cameraStatus} />
+        </div>
       </div>
       <div className="w-full aspect-video bg-zinc-900 relative overflow-hidden flex items-center justify-center shrink-0 mb-2">
          <LivePreview isRecording={isRecording} settings={settings} orientation="portrait" />
         {settings.histogram && <div className="absolute bottom-4 left-4 z-10 scale-75 origin-bottom-left"><Histogram data={systemStats.histogram} /></div>}
         {!isMonitorMode && <div className="absolute right-4 top-1/2 -translate-y-1/2 flex flex-col gap-2">
            <button onClick={() => updateSetting('peaking', !settings.peaking)} className={cn("p-2 glass rounded-lg transition-colors", settings.peaking ? "text-accent-blue" : "text-white/60")}><Focus className="w-5 h-5" /></button>
+           <button onClick={() => updateSetting('focusZoom', !settings.focusZoom)} className={cn("p-2 glass rounded-lg transition-colors", settings.focusZoom ? "text-accent-blue" : "text-white/60")}><Search className="w-5 h-5" /></button>
            <button onClick={() => updateSetting('zebras', !settings.zebras)} className={cn("p-2 glass rounded-lg transition-colors", settings.zebras ? "text-accent-blue" : "text-white/60")}><Activity className="w-5 h-5" /></button>
            <button onClick={() => updateSetting('falseColor', !settings.falseColor)} className={cn("p-2 glass rounded-lg transition-colors", settings.falseColor ? "text-accent-blue" : "text-white/60")}><Box className="w-5 h-5" /></button>
            <button onClick={() => updateSetting('histogram', !settings.histogram)} className={cn("p-2 glass rounded-lg transition-colors", settings.histogram ? "text-accent-blue" : "text-white/60")}><SlidersHorizontal className="w-5 h-5" /></button>
@@ -1010,7 +1223,7 @@ const PortraitLayout = memo(({
             <TelemetryItem label="FPS" value={settings.fps} active={!isMonitorMode && activeQuickSetting?.id === 'fps'} onClick={(pos) => !isMonitorMode && setActiveQuickSetting(activeQuickSetting?.id === 'fps' ? null : { id: 'fps', position: pos })} />
             <TelemetryItem label="ISO" value={settings.iso} active={!isMonitorMode && activeQuickSetting?.id === 'iso'} onClick={(pos) => !isMonitorMode && setActiveQuickSetting(activeQuickSetting?.id === 'iso' ? null : { id: 'iso', position: pos })} />
             <TelemetryItem label="WB" value={settings.wb === 'Manual' ? `${settings.kelvin}K` : settings.wb} active={!isMonitorMode && (activeQuickSetting?.id === 'wb' || activeQuickSetting?.id === 'kelvin')} onClick={(pos) => { if (!isMonitorMode) { if (settings.wb === 'Manual') { setActiveQuickSetting(activeQuickSetting?.id === 'kelvin' ? { id: 'wb', position: pos } : { id: 'kelvin', position: pos }); } else { setActiveQuickSetting(activeQuickSetting?.id === 'wb' ? null : { id: 'wb', position: pos }); } } }} />
-            <TelemetryItem label="SHUT" value={settings.shutterMode === '180' ? '180°' : settings.shutter} active={!isMonitorMode && activeQuickSetting?.id === 'shutter'} onClick={(pos) => !isMonitorMode && settings.shutterMode !== '180' && setActiveQuickSetting(activeQuickSetting?.id === 'shutter' ? null : { id: 'shutter', position: pos })} />
+            <TelemetryItem label="SHUT" value={getShutterDisplay(settings, true)} active={!isMonitorMode && activeQuickSetting?.id === 'shutter'} onClick={(pos) => !isMonitorMode && settings.shutterMode !== '180' && setActiveQuickSetting(activeQuickSetting?.id === 'shutter' ? null : { id: 'shutter', position: pos })} />
          </div>
           <div className="grid grid-cols-3 items-center gap-2 px-2 mt-1">
             <div className="w-14 justify-self-start" />
@@ -1038,6 +1251,7 @@ const App = () => {
   const [isInitialized, setIsInitialized] = useState(false);
   const [wifiStatus, setWifiStatus] = useState({ supported: false, connected: false, ssid: '', ip: '' });
   const [streamStatus, setStreamStatus] = useState({ enabled: false, active: false, audio: true, path: 'picam', rtspUrl: 'rtsp://<pi-ip>:8554/picam', webrtcUrl: 'http://<pi-ip>:8889/picam' });
+  const [cameraStatus, setCameraStatus] = useState({ mode: 'unknown', running: false, recording: false });
   const [streamLoading, setStreamLoading] = useState(false);
   const [wifiNetworks, setWifiNetworks] = useState([]);
   const [wifiSSID, setWifiSSID] = useState('');
@@ -1072,11 +1286,11 @@ const App = () => {
   }, []);
 
   const [systemStats, setSystemStats] = useState({
-    cpuTemp: 0, voltage: 0, diskFree: 0, diskTotal: 1, memoryFree: 0, histogram: []
+    cpuTemp: 0, voltage: 0, diskFree: 0, diskTotal: 1, memoryFree: 0, histogram: [], audioStatus: { enabled: false, paused: false, capturing: false, device: '', signalPresent: false, lastError: '' }
   });
 
   const [settings, setSettings] = useState({
-    fps: 24, timecodeMode: 'recordRun', timecodeFrames: 0, shutter: '1/48', shutterMode: '180', iso: 800, wb: 'Daylight', tint: '0', resolution: '1080p', recordResolution: '1080p', codec: 'H.264 (HW)', lut: 'Rec.709', denoise: 'Fast', anamorphic: '1.0x', metering: 'Matrix', flicker: 'Off', bitrate: 25, peaking: false, peakingMono: false, zebras: false, falseColor: false, histogram: true, grid: false, kelvin: 5600, audioGain: 50, audioEnabled: false, audioDevice: 'plughw:1,0', audioFormat: 'AAC', container: 'MP4', previewMode: 'control', autoHotspot: true, hotspotSSID: '', hotspotPassword: ''
+    fps: 24, timecodeMode: 'recordRun', timecodeFrames: 0, shutter: '1/48', shutterMode: '180', iso: 800, wb: 'Daylight', tint: '0', resolution: '1080p', recordResolution: '1080p', codec: 'H.264 (HW)', lut: 'Rec.709', denoise: 'Fast', anamorphic: '1.0x', metering: 'Matrix', flicker: 'Off', bitrate: 25, peaking: false, peakingMono: false, focusZoom: false, zebras: false, falseColor: false, overlayQuality: 'medium', histogram: true, grid: false, kelvin: 5600, audioGain: 50, audioEnabled: false, audioDevice: 'plughw:1,0', audioFormat: 'AAC', lowCut: true, lowCutHz: 100, humFilter: 'Off', humHarmonics: true, container: 'MP4', previewMode: 'control', autoHotspot: true, hotspotSSID: '', hotspotPassword: ''
   });
   const recordRunStartMsRef = useRef(null);
   const recordRunStartFpsRef = useRef(24);
@@ -1107,21 +1321,28 @@ const App = () => {
     return () => clearTimeout(timer);
   }, [settings, isInitialized]);
 
+  useEffect(() => {
+    const isFloat = String(settings.audioFormat || '').toLowerCase() === '32-bit float';
+    if (isFloat && String(settings.container || '').toUpperCase() !== 'MKV') {
+      setSettings((prev) => ({ ...prev, container: 'MKV' }));
+      toast('Switched container to MKV for 32-bit Float audio.', { icon: 'ℹ️' });
+    }
+  }, [settings.audioFormat, settings.container]);
+
   // Handle Shutter 180 Calculation
   useEffect(() => {
     if (settings.shutterMode === '180') {
-      const shutterVal = Math.round(settings.fps * 2);
-      setSettings(prev => ({ ...prev, shutter: `1/${shutterVal}` }));
+      setSettings(prev => ({ ...prev, shutter: '180' }));
     }
   }, [settings.fps, settings.shutterMode]);
 
   useEffect(() => {
-    const allowed = getFpsOptions(settings.resolution);
+    const allowed = getFpsOptions(settings.recordResolution);
     if (!allowed.includes(settings.fps)) {
       const fallback = Math.max(...allowed);
       setSettings(prev => ({ ...prev, fps: fallback }));
     }
-  }, [settings.resolution, settings.fps]);
+  }, [settings.recordResolution, settings.fps]);
 
   useEffect(() => {
     if (!isInitialized) return;
@@ -1191,6 +1412,20 @@ const App = () => {
     refreshWifiStatus();
     refreshStreamStatus();
   }, [refreshWifiStatus, refreshStreamStatus]);
+
+  useEffect(() => {
+    const pollCameraStatus = () => {
+      callBackend('GetCameraStatus')
+        .then((status) => {
+          if (!status) return;
+          setCameraStatus(status);
+        })
+        .catch(() => {});
+    };
+    pollCameraStatus();
+    const interval = setInterval(pollCameraStatus, 1000);
+    return () => clearInterval(interval);
+  }, []);
 
   useEffect(() => {
     if (!(showSettings && activeTab === 'network') || wifiLoading) return;
@@ -1337,9 +1572,20 @@ const App = () => {
 
   const toggleRecording = useCallback(() => {
     const stopping = isRecording;
+    let stopCompleted = false;
     if (stopping) setIsFinalizing(true);
-    return callBackend('ToggleRecording')
+    const togglePromise = callBackend('ToggleRecording');
+    const guardedToggle = stopping
+      ? Promise.race([
+          togglePromise,
+          new Promise((_, reject) => {
+            window.setTimeout(() => reject(new Error('Finalize timeout')), 15000);
+          })
+        ])
+      : togglePromise;
+    return guardedToggle
       .then((recording) => {
+        stopCompleted = true;
         setIsRecording(recording);
         return callBackend('GetConfig')
           .then((cfg) => {
@@ -1351,10 +1597,19 @@ const App = () => {
           })
           .catch(() => {});
       })
+      .catch((err) => {
+        if (stopping) {
+          toast.error('Finalize took too long. Clip may still be processing.');
+          return;
+        }
+        throw err;
+      })
       .finally(() => {
         if (stopping) {
           setIsFinalizing(false);
-          toast.success('Recording finalized.');
+          if (stopCompleted) {
+            toast.success('Recording finalized.');
+          }
         }
       });
   }, [isRecording]);
@@ -1398,7 +1653,7 @@ const App = () => {
       />
       <AnimatePresence mode="wait">
         <motion.div key={orientation} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.3 }} className="relative w-full h-screen overflow-hidden">
-          {orientation === 'landscape' ? <LandscapeLayout compact={compactLandscape} settings={settings} setSettings={setSettings} activeQuickSetting={activeQuickSetting} setActiveQuickSetting={setActiveQuickSetting} isRecording={isRecording} toggleRecording={toggleRecording} timecode={timecode} setActiveTab={setActiveTab} setShowSettings={setShowSettings} systemStats={systemStats} audioLevels={audioLevels} wifiStatus={wifiStatus} /> : <PortraitLayout settings={settings} setSettings={setSettings} activeQuickSetting={activeQuickSetting} setActiveQuickSetting={setActiveQuickSetting} isRecording={isRecording} toggleRecording={toggleRecording} timecode={timecode} setActiveTab={setActiveTab} setShowSettings={setShowSettings} systemStats={systemStats} audioLevels={audioLevels} wifiStatus={wifiStatus} />}
+          {orientation === 'landscape' ? <LandscapeLayout compact={compactLandscape} settings={settings} setSettings={setSettings} activeQuickSetting={activeQuickSetting} setActiveQuickSetting={setActiveQuickSetting} isRecording={isRecording} toggleRecording={toggleRecording} timecode={timecode} setActiveTab={setActiveTab} setShowSettings={setShowSettings} systemStats={systemStats} audioLevels={audioLevels} wifiStatus={wifiStatus} cameraStatus={cameraStatus} /> : <PortraitLayout settings={settings} setSettings={setSettings} activeQuickSetting={activeQuickSetting} setActiveQuickSetting={setActiveQuickSetting} isRecording={isRecording} toggleRecording={toggleRecording} timecode={timecode} setActiveTab={setActiveTab} setShowSettings={setShowSettings} systemStats={systemStats} audioLevels={audioLevels} wifiStatus={wifiStatus} cameraStatus={cameraStatus} />}
           <AnimatePresence>{activeQuickSetting && <QuickPicker activeQuickSetting={activeQuickSetting} settings={settings} setSettings={setSettings} setActiveQuickSetting={setActiveQuickSetting} position={activeQuickSetting.position} dynamicOptions={{ audioDevice: audioDevices }} />}</AnimatePresence>
           <AnimatePresence>{showSettings && <SettingsOverlay orientation={orientation} activeTab={activeTab} setActiveTab={setActiveTab} setShowSettings={setShowSettings} settings={settings} setSettings={setSettings} setActiveQuickSetting={setActiveQuickSetting} systemStats={systemStats} audioLevels={audioLevels} wifiStatus={wifiStatus} wifiNetworks={wifiNetworks} wifiSSID={wifiSSID} setWifiSSID={setWifiSSID} wifiPassword={wifiPassword} setWifiPassword={setWifiPassword} wifiLoading={wifiLoading} wifiMessage={wifiMessage} onWifiScan={scanWifi} onWifiConnect={connectWifi} onHotspotStart={startHotspot} onHotspotStop={stopHotspot} streamStatus={streamStatus} onStreamStart={startStreaming} onStreamStop={stopStreaming} streamLoading={streamLoading} />}</AnimatePresence>
           <AnimatePresence>{isFinalizing && <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 z-[120] bg-zinc-950 flex items-center justify-center"><div className="px-7 py-5 rounded-xl bg-zinc-900 border border-zinc-700 text-white text-sm font-semibold uppercase tracking-widest flex items-center gap-3"><div className="w-4 h-4 rounded-full border-2 border-zinc-500 border-t-white animate-spin" />Finalizing recording...</div></motion.div>}</AnimatePresence>
