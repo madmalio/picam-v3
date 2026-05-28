@@ -17,6 +17,7 @@ import subprocess
 import struct
 import tempfile
 import zipfile
+import socket
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import (
@@ -88,6 +89,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "streamAudio": True,
     "streamPath": "picam",
     "streamResolution": "1080p",
+    "streamFps": 30,
+    "streamBitrate": 8000,
+    "streamPreset": "balanced",
+    "streamMode": "hw-v2",
+    "streamAudioCodec": "opus",
 }
 
 
@@ -200,6 +206,37 @@ def normalize_settings(input_settings: dict[str, Any]) -> dict[str, Any]:
         stream_res = "1080p"
     s["streamResolution"] = stream_res
 
+    try:
+        stream_fps = int(round(float(s.get("streamFps", 30)) or 30))
+    except Exception:
+        stream_fps = 30
+    if stream_fps not in {15, 24, 25, 30}:
+        stream_fps = 30
+    s["streamFps"] = stream_fps
+
+    try:
+        stream_bitrate = int(round(float(s.get("streamBitrate", 8000)) or 8000))
+    except Exception:
+        stream_bitrate = 8000
+    s["streamBitrate"] = max(1000, min(20000, stream_bitrate))
+
+    stream_preset = str(s.get("streamPreset", "balanced") or "balanced").strip().lower()
+    if stream_preset not in {"low-latency", "balanced", "quality"}:
+        stream_preset = "balanced"
+    s["streamPreset"] = stream_preset
+
+    stream_mode = str(s.get("streamMode", "hw-v2") or "hw-v2").strip().lower()
+    if stream_mode not in {"hw-v2", "obs-srt", "obs-srt-branch", "obs-rtmp"}:
+        stream_mode = "hw-v2"
+    s["streamMode"] = stream_mode
+
+    stream_audio_codec = (
+        str(s.get("streamAudioCodec", "opus") or "opus").strip().lower()
+    )
+    if stream_audio_codec not in {"opus", "aac"}:
+        stream_audio_codec = "opus"
+    s["streamAudioCodec"] = stream_audio_codec
+
     return s
 
 
@@ -210,6 +247,7 @@ settings_cache = DEFAULT_CONFIG.copy()
 record_started_at: float | None = None
 record_started_fps: int = 24
 record_last_path: Path | None = None
+last_wifi_client_profile: str = ""
 shutdown_flag = threading.Event()
 frame_lock = threading.Lock()
 latest_frame: bytes = FRAME_JPEG
@@ -289,6 +327,7 @@ class AudioLevelWorker:
     def _start_proc(self, device: str) -> subprocess.Popen | None:
         if os.name == "nt":
             return None
+        channels = _input_channels_for_device(device)
         try:
             return subprocess.Popen(
                 [
@@ -299,7 +338,7 @@ class AudioLevelWorker:
                     "-f",
                     "S16_LE",
                     "-c",
-                    "2",
+                    str(channels),
                     "-r",
                     "48000",
                     "-t",
@@ -372,18 +411,29 @@ class AudioLevelWorker:
                 samples = struct.unpack(
                     "<" + "h" * sample_count, data[: sample_count * 2]
                 )
+                channels = _input_channels_for_device(current_device)
                 left_sq = 0.0
                 right_sq = 0.0
-                frames = sample_count // 2
-                if frames <= 0:
-                    continue
-                for i in range(frames):
-                    l = float(samples[i * 2])
-                    r = float(samples[i * 2 + 1])
-                    left_sq += l * l
-                    right_sq += r * r
-                l_rms = math.sqrt(left_sq / frames) / 32768.0
-                r_rms = math.sqrt(right_sq / frames) / 32768.0
+                if channels <= 1:
+                    frames = sample_count
+                    if frames <= 0:
+                        continue
+                    for i in range(frames):
+                        v = float(samples[i])
+                        left_sq += v * v
+                    l_rms = math.sqrt(left_sq / frames) / 32768.0
+                    r_rms = l_rms
+                else:
+                    frames = sample_count // 2
+                    if frames <= 0:
+                        continue
+                    for i in range(frames):
+                        l = float(samples[i * 2])
+                        r = float(samples[i * 2 + 1])
+                        left_sq += l * l
+                        right_sq += r * r
+                    l_rms = math.sqrt(left_sq / frames) / 32768.0
+                    r_rms = math.sqrt(right_sq / frames) / 32768.0
                 l_peak = min(1.0, max(0.0, l_rms * 3.2))
                 r_peak = min(1.0, max(0.0, r_rms * 3.2))
                 with self.level_lock:
@@ -414,6 +464,7 @@ class AudioRecordSession:
             str(settings.get("audioDevice", "default") or "default").strip()
             or "default"
         )
+        channels = _input_channels_for_device(device)
         fmt = str(settings.get("audioFormat", "AAC") or "AAC").strip().lower()
         sample_fmt = "FLOAT_LE" if fmt == "32-bit float" else "S16_LE"
         out = target_video_path.with_suffix(".audio.wav")
@@ -427,7 +478,7 @@ class AudioRecordSession:
                     "-f",
                     sample_fmt,
                     "-c",
-                    "2",
+                    str(channels),
                     "-r",
                     "48000",
                     "-t",
@@ -465,6 +516,390 @@ class AudioRecordSession:
 
 audio_level_worker = AudioLevelWorker()
 audio_record_session = AudioRecordSession()
+
+
+class StreamPublisher:
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+        self.lock = threading.Lock()
+        self.last_error = ""
+        self.audio_requested = False
+        self.audio_active = False
+        self.audio_reason = ""
+
+    def is_active(self) -> bool:
+        with self.lock:
+            if self.proc is None:
+                return False
+            if self.proc.poll() is None:
+                return True
+            err_text = ""
+            try:
+                if self.proc.stderr is not None:
+                    err_text = (self.proc.stderr.read() or "").strip()
+            except Exception:
+                err_text = ""
+            self.last_error = err_text or "stream publisher exited"
+            self.proc = None
+            self.audio_active = False
+            return False
+
+    def get_audio_state(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "requested": bool(self.audio_requested),
+                "active": bool(self.audio_active),
+                "reason": str(self.audio_reason),
+            }
+
+    def get_last_error(self) -> str:
+        with self.lock:
+            return str(self.last_error)
+
+    def start(self, cfg: dict[str, Any]) -> tuple[bool, str]:
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is None:
+                return True, ""
+
+            path = (
+                str(cfg.get("streamPath", "picam") or "picam").strip().strip("/")
+                or "picam"
+            )
+            requested_audio = bool(cfg.get("streamAudio", True)) and bool(
+                cfg.get("audioEnabled", False)
+            )
+            stream_audio = requested_audio
+            stream_res = (
+                str(cfg.get("streamResolution", "1080p") or "1080p").strip().lower()
+            )
+            stream_fps = int(cfg.get("streamFps", 30) or 30)
+            stream_bitrate = int(cfg.get("streamBitrate", 8000) or 8000)
+            stream_preset = (
+                str(cfg.get("streamPreset", "balanced") or "balanced").strip().lower()
+            )
+            stream_mode = str(cfg.get("streamMode", "hw-v2") or "hw-v2").strip().lower()
+            stream_audio_codec = (
+                str(cfg.get("streamAudioCodec", "opus") or "opus").strip().lower()
+            )
+            audio_device = (
+                str(cfg.get("audioDevice", "default") or "default").strip() or "default"
+            )
+            input_channels = _input_channels_for_device(audio_device)
+            self.audio_requested = bool(requested_audio)
+            self.audio_active = False
+            self.audio_reason = ""
+
+            if requested_audio and is_recording:
+                stream_audio = False
+                self.audio_reason = (
+                    "stream audio disabled while recording to protect recording audio"
+                )
+            out_url = f"rtsp://127.0.0.1:8554/{path}"
+            out_format = "rtsp"
+            if stream_mode == "obs-srt":
+                out_url = f"srt://127.0.0.1:8890?streamid=publish:{path}&pkt_size=1316&latency=120"
+                out_format = "mpegts"
+            if stream_mode == "obs-rtmp":
+                out_url = f"rtmp://127.0.0.1:1935/{path}"
+                out_format = "flv"
+            if stream_mode == "obs-srt-branch":
+                out_url = f"srt://127.0.0.1:8890?streamid=publish:{path}&pkt_size=1316&latency=120"
+
+                if not stream_audio:
+                    self.last_error = "obs-srt-branch requires streamAudio=true"
+                    return False, self.last_error
+
+                cmd = [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-fflags",
+                    "nobuffer",
+                    "-flags",
+                    "low_delay",
+                    "-thread_queue_size",
+                    "512",
+                    "-f",
+                    "mjpeg",
+                    "-i",
+                    "http://127.0.0.1:8080/stream",
+                    "-thread_queue_size",
+                    "512",
+                    "-ac",
+                    str(input_channels),
+                    "-f",
+                    "alsa",
+                    "-i",
+                    audio_device,
+                    "-filter_complex",
+                    "[1:a]volume=4.0[a_stream]",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[a_stream]",
+                    "-c:v",
+                    "h264_v4l2m2m",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-r",
+                    str(stream_fps),
+                    "-b:v",
+                    f"{stream_bitrate}k",
+                    "-maxrate",
+                    f"{stream_bitrate}k",
+                    "-bufsize",
+                    f"{stream_bitrate * 2}k",
+                    "-g",
+                    str(max(15, stream_fps)),
+                    "-c:a",
+                    "mp2",
+                    "-b:a",
+                    "192k",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-muxdelay",
+                    "0",
+                    "-muxpreload",
+                    "0",
+                    "-mpegts_flags",
+                    "+resend_headers+pat_pmt_at_frames",
+                    "-f",
+                    "mpegts",
+                    out_url,
+                ]
+
+                try:
+                    self.proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    time.sleep(0.8)
+                    if self.proc.poll() is not None:
+                        err_text = ""
+                        try:
+                            if self.proc.stderr is not None:
+                                err_text = (self.proc.stderr.read() or "").strip()
+                        except Exception:
+                            err_text = ""
+                        self.proc = None
+                        self.audio_active = False
+                        self.last_error = (
+                            err_text or "stream publisher exited immediately"
+                        )
+                        return False, self.last_error
+                    self.last_error = ""
+                    self.audio_active = bool(stream_audio)
+                    return True, ""
+                except Exception as exc:
+                    self.proc = None
+                    self.audio_active = False
+                    self.last_error = str(exc)
+                    return False, str(exc)
+
+            size = "1920:1080" if stream_res == "1080p" else "1280:720"
+            x264_preset = "veryfast"
+            if stream_preset == "quality":
+                x264_preset = "medium"
+            elif stream_preset == "low-latency":
+                x264_preset = "superfast"
+
+            use_hw_encoder = stream_mode in {"hw-v2", "obs-srt"}
+
+            def _build_cmd(include_audio: bool) -> list[str]:
+                cmd_local = [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-fflags",
+                    "nobuffer",
+                    "-flags",
+                    "low_delay",
+                    "-thread_queue_size",
+                    "512",
+                    "-f",
+                    "mjpeg",
+                    "-i",
+                    "http://127.0.0.1:8080/stream",
+                ]
+
+                if include_audio:
+                    cmd_local.extend(
+                        [
+                            "-thread_queue_size",
+                            "512",
+                            "-ac",
+                            str(input_channels),
+                            "-ar",
+                            "48000",
+                            "-f",
+                            "alsa",
+                            "-i",
+                            audio_device,
+                        ]
+                    )
+
+                cmd_local.extend(
+                    [
+                        "-c:v",
+                        "h264_v4l2m2m" if use_hw_encoder else "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-vf",
+                        f"scale={size}",
+                        "-r",
+                        str(stream_fps),
+                        "-b:v",
+                        f"{stream_bitrate}k",
+                        "-maxrate",
+                        f"{stream_bitrate}k",
+                        "-bufsize",
+                        f"{stream_bitrate * 2}k",
+                        "-g",
+                        str(max(15, stream_fps)),
+                    ]
+                )
+                if not use_hw_encoder:
+                    cmd_local.extend(["-preset", x264_preset, "-tune", "zerolatency"])
+
+                if include_audio:
+                    if (
+                        stream_mode in {"obs-srt", "obs-rtmp"}
+                        or stream_audio_codec == "aac"
+                    ):
+                        cmd_local.extend(
+                            [
+                                "-af",
+                                "aresample=async=1:first_pts=0",
+                                "-c:a",
+                                "aac",
+                                "-b:a",
+                                "128k",
+                                "-ar",
+                                "48000",
+                                "-ac",
+                                "2",
+                            ]
+                        )
+                    else:
+                        cmd_local.extend(
+                            [
+                                "-af",
+                                "aresample=async=1:first_pts=0",
+                                "-c:a",
+                                "libopus",
+                                "-b:a",
+                                "96k",
+                                "-ar",
+                                "48000",
+                                "-ac",
+                                "2",
+                            ]
+                        )
+                else:
+                    cmd_local.extend(["-an"])
+
+                if stream_mode == "obs-rtmp":
+                    cmd_local.extend(["-flvflags", "no_duration_filesize"])
+
+                cmd_local.extend(["-f", out_format, out_url])
+                return cmd_local
+
+            cmd = _build_cmd(stream_audio)
+
+            def _spawn(command: list[str]) -> tuple[bool, str]:
+                try:
+                    self.proc = subprocess.Popen(
+                        command,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    time.sleep(0.6)
+                    if self.proc.poll() is not None:
+                        err_text = ""
+                        try:
+                            if self.proc.stderr is not None:
+                                err_text = (self.proc.stderr.read() or "").strip()
+                        except Exception:
+                            err_text = ""
+                        self.proc = None
+                        return False, err_text or "stream publisher exited immediately"
+                    return True, ""
+                except Exception as exc:
+                    self.proc = None
+                    return False, str(exc)
+
+            ok, err = _spawn(cmd)
+            if (not ok) and stream_audio:
+                busy_hint = err.lower()
+                if (
+                    "device or resource busy" in busy_hint
+                    or "resource busy" in busy_hint
+                    or "cannot open audio device" in busy_hint
+                ):
+                    fallback_cmd = _build_cmd(False)
+                    ok2, err2 = _spawn(fallback_cmd)
+                    if ok2:
+                        self.audio_reason = (
+                            "stream audio disabled because capture device is busy"
+                        )
+                        self.audio_active = False
+                        self.last_error = ""
+                        return True, ""
+                    err = err2
+
+            if ok:
+                self.last_error = ""
+                self.audio_active = bool(stream_audio)
+                return True, ""
+            self.audio_active = False
+            self.last_error = err
+            return False, err
+
+    def stop(self) -> None:
+        with self.lock:
+            proc = self.proc
+            self.proc = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        with self.lock:
+            self.audio_active = False
+
+
+stream_publisher = StreamPublisher()
+
+
+def _sync_audio_level_worker() -> None:
+    # Keep meter capture stopped while recording or while stream publisher is using audio.
+    suppress = bool(is_recording) or stream_publisher.is_active()
+    if suppress:
+        audio_level_worker.pause()
+    else:
+        audio_level_worker.resume()
+
+
+def _input_channels_for_device(device: str) -> int:
+    d = str(device or "").strip().lower()
+    # dsnoop virtual input configured as mono in ~/.asoundrc
+    if d == "picam_in":
+        return 1
+    return 2
 
 
 def _overlay_enabled(settings: dict[str, Any]) -> bool:
@@ -591,6 +1026,7 @@ class Picamera2RecorderBackend(RecorderBackend):
             output = FfmpegOutput(str(target))
             if not camera_worker.start_recording(encoder, output):
                 raise RuntimeError("camera worker recording start failed")
+            # Recording sidecar needs exclusive access to capture device.
             audio_level_worker.pause()
             self.audio_path = audio_record_session.start(settings, target)
             self.output_path = target
@@ -632,7 +1068,7 @@ class Picamera2RecorderBackend(RecorderBackend):
         except Exception as exc:
             print(f"Recorder backend: stop failed ({exc})")
         finally:
-            audio_level_worker.resume()
+            _sync_audio_level_worker()
             self.output_path = None
             self.audio_path = None
 
@@ -1509,13 +1945,35 @@ def _active_wifi_connection(device: str) -> tuple[str, bool]:
         if len(parts) < 3:
             continue
         name, conn_type, dev = parts[0], parts[1], parts[2]
-        if conn_type == "802-11-wireless" and dev == device:
+        if conn_type in {"802-11-wireless", "wifi"} and dev == device:
             ok_mode, mode_out, _ = _run_nmcli(
                 ["-t", "-g", "802-11-wireless.mode", "connection", "show", name]
             )
             mode = mode_out.strip().lower() if ok_mode else ""
             return name, mode == "ap"
     return "", False
+
+
+def _active_wifi_connections(device: str) -> list[tuple[str, bool]]:
+    ok, out, _ = _run_nmcli(
+        ["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"]
+    )
+    if not ok:
+        return []
+    rows: list[tuple[str, bool]] = []
+    for line in out.splitlines():
+        parts = _split_escaped_colon(line)
+        if len(parts) < 3:
+            continue
+        name, conn_type, dev = parts[0], parts[1], parts[2]
+        if dev != device or conn_type not in {"802-11-wireless", "wifi"}:
+            continue
+        ok_mode, mode_out, _ = _run_nmcli(
+            ["-t", "-g", "802-11-wireless.mode", "connection", "show", name]
+        )
+        mode = mode_out.strip().lower() if ok_mode else ""
+        rows.append((name, mode == "ap"))
+    return rows
 
 
 def _active_wifi_ssid() -> str:
@@ -1529,6 +1987,76 @@ def _active_wifi_ssid() -> str:
         if parts[0].strip() == "*":
             return parts[1].strip()
     return ""
+
+
+def _default_hotspot_ssid() -> str:
+    host = socket.gethostname() or "picam"
+    host = (host or "picam").strip().replace(" ", "-")
+    return f"picam-{host}"[:31]
+
+
+def _start_hotspot_internal(ssid: str, password: str) -> tuple[bool, str]:
+    ssid = str(ssid or "").strip()
+    password = str(password or "")
+    if not ssid:
+        ssid = _default_hotspot_ssid()
+    if len(password) < 8:
+        return False, "invalid hotspot credentials"
+
+    device = _wifi_device()
+    if not device:
+        return False, "no wifi device"
+
+    profile = f"picam-hotspot-{device}"
+    ok_exists, _, _ = _run_nmcli(["connection", "show", profile], timeout=8.0)
+    if not ok_exists:
+        ok_add, _, err_add = _run_nmcli(
+            [
+                "connection",
+                "add",
+                "type",
+                "wifi",
+                "ifname",
+                device,
+                "con-name",
+                profile,
+                "autoconnect",
+                "no",
+                "ssid",
+                ssid,
+            ],
+            timeout=20.0,
+        )
+        if not ok_add:
+            return False, (err_add or "").strip()
+
+    _run_nmcli(
+        ["connection", "modify", profile, "802-11-wireless.mode", "ap"], timeout=10.0
+    )
+    _run_nmcli(
+        ["connection", "modify", profile, "802-11-wireless.band", "bg"], timeout=10.0
+    )
+    _run_nmcli(
+        ["connection", "modify", profile, "802-11-wireless.ssid", ssid], timeout=10.0
+    )
+    _run_nmcli(
+        [
+            "connection",
+            "modify",
+            profile,
+            "wifi-sec.key-mgmt",
+            "wpa-psk",
+            "wifi-sec.psk",
+            password,
+        ],
+        timeout=12.0,
+    )
+    _run_nmcli(["connection", "modify", profile, "ipv4.method", "shared"], timeout=10.0)
+    _run_nmcli(["connection", "modify", profile, "ipv6.method", "ignore"], timeout=10.0)
+    ok_up, _, err_up = _run_nmcli(
+        ["connection", "up", profile, "ifname", device], timeout=25.0
+    )
+    return ok_up, (err_up or "").strip()
 
 
 def finalize_placeholder_record(path: Path) -> None:
@@ -1557,10 +2085,63 @@ def startup() -> None:
     audio_level_worker.start()
     camera_worker.apply_preview_settings(settings_cache)
 
+    def _auto_hotspot_boot_guard() -> None:
+        if not _nmcli_available():
+            return
+        time.sleep(20.0)
+        for _ in range(8):
+            with state_lock:
+                cfg = dict(settings_cache)
+            if not bool(cfg.get("autoHotspot", True)):
+                return
+
+            device = _wifi_device()
+            if not device:
+                time.sleep(15.0)
+                continue
+
+            active_name, is_ap = _active_wifi_connection(device)
+            if is_ap:
+                return
+
+            ok_stat, out_stat, _ = _run_nmcli(
+                ["-t", "-f", "DEVICE,STATE", "device", "status"]
+            )
+            connected = False
+            if ok_stat:
+                for line in out_stat.splitlines():
+                    parts = _split_escaped_colon(line)
+                    if (
+                        len(parts) >= 2
+                        and parts[0] == device
+                        and parts[1] == "connected"
+                    ):
+                        connected = True
+                        break
+            if (
+                connected
+                and active_name
+                and (not active_name.startswith("picam-hotspot-"))
+            ):
+                return
+
+            ssid = str(cfg.get("hotspotSSID", "") or "").strip()
+            password = str(cfg.get("hotspotPassword", "") or "")
+            ok_ap, err_ap = _start_hotspot_internal(ssid, password)
+            if ok_ap:
+                print("Auto-hotspot: started AP due to missing client Wi-Fi")
+                return
+
+            print(f"Auto-hotspot: attempt failed ({err_ap})")
+            time.sleep(15.0)
+
+    threading.Thread(target=_auto_hotspot_boot_guard, daemon=True).start()
+
 
 @app.on_event("shutdown")
 def on_shutdown() -> None:
     shutdown_flag.set()
+    stream_publisher.stop()
     audio_record_session.stop()
     audio_level_worker.stop()
     camera_worker.stop()
@@ -1615,6 +2196,7 @@ def toggle_record() -> JSONResponse:
                 is_recording = True
                 record_started_at = time.time()
                 record_started_fps = max(1, int(settings_cache.get("fps", 24) or 24))
+                _sync_audio_level_worker()
             except Exception as exc:
                 print(f"Recorder start failed: {exc}")
                 is_recording = False
@@ -1642,11 +2224,11 @@ def toggle_record() -> JSONResponse:
                     camera_worker.apply_preview_settings(dict(settings_cache))
                 except Exception as exc:
                     print(f"Preview recover after stop failed: {exc}")
-                audio_level_worker.resume()
                 is_recording = False
                 record_started_at = None
                 record_started_fps = max(1, int(settings_cache.get("fps", 24) or 24))
                 record_last_path = None
+                _sync_audio_level_worker()
         return JSONResponse({"recording": is_recording})
 
 
@@ -1718,15 +2300,11 @@ def frame_jpg() -> Response:
 async def mjpeg_generator(request: Request):
     boundary = b"--frame\r\n"
     header = b"Content-Type: image/jpeg\r\n\r\n"
-    started = time.time()
-    max_session_sec = 6.0
     try:
         while True:
             if shutdown_flag.is_set():
                 break
             if await request.is_disconnected():
-                break
-            if time.time() - started >= max_session_sec:
                 break
             with frame_lock:
                 frame = latest_frame
@@ -2190,33 +2768,107 @@ def wifi_connect(payload: dict[str, Any]) -> JSONResponse:
 
 @app.post("/api/wifi/hotspot/start")
 def hotspot_start(payload: dict[str, Any]) -> JSONResponse:
+    global last_wifi_client_profile
     if not _nmcli_available():
         return JSONResponse({"success": False, "error": "nmcli not found"})
     ssid = str((payload or {}).get("ssid", "") or "").strip()
     password = str((payload or {}).get("password", "") or "")
-    if not ssid or len(password) < 8:
-        return JSONResponse({"success": False, "error": "invalid hotspot credentials"})
-
     device = _wifi_device()
-    args = ["device", "wifi", "hotspot", "ssid", ssid, "password", password]
-    if device:
-        args.extend(["ifname", device])
-    ok, _, err = _run_nmcli(args, timeout=20.0)
-    return JSONResponse({"success": ok, "error": err.strip()})
+
+    for name, is_ap in _active_wifi_connections(device):
+        if not is_ap:
+            last_wifi_client_profile = name
+            break
+
+    ok_up, err_up = _start_hotspot_internal(ssid, password)
+    return JSONResponse({"success": ok_up, "error": err_up})
 
 
 @app.post("/api/wifi/hotspot/stop")
 def hotspot_stop() -> JSONResponse:
+    global last_wifi_client_profile
     if not _nmcli_available():
         return JSONResponse({"success": False, "error": "nmcli not found"})
     device = _wifi_device()
     if not device:
         return JSONResponse({"success": False, "error": "no wifi device"})
-    active_name, hotspot = _active_wifi_connection(device)
-    if not active_name or not hotspot:
-        return JSONResponse({"success": True})
-    ok, _, err = _run_nmcli(["connection", "down", active_name], timeout=15.0)
-    return JSONResponse({"success": ok, "error": err.strip()})
+    errors: list[str] = []
+    active_rows = _active_wifi_connections(device)
+    targets: list[str] = []
+    for name, is_ap in active_rows:
+        if is_ap or name.startswith("picam-hotspot-"):
+            targets.append(name)
+
+    fallback_profile = f"picam-hotspot-{device}"
+    if fallback_profile not in targets:
+        targets.append(fallback_profile)
+
+    for target in targets:
+        ok_down, _, err_down = _run_nmcli(["connection", "down", target], timeout=15.0)
+        if ok_down:
+            continue
+        err_text = (err_down or "").strip().lower()
+        if ("not active" in err_text) or ("unknown connection" in err_text):
+            continue
+        if err_down and err_down.strip():
+            errors.append(err_down.strip())
+
+    client_candidates: list[str] = []
+    if last_wifi_client_profile:
+        client_candidates.append(last_wifi_client_profile)
+
+    ok_profiles, out_profiles, _ = _run_nmcli(
+        ["-t", "-f", "NAME,TYPE,AUTOCONNECT", "connection", "show"], timeout=10.0
+    )
+    if ok_profiles:
+        for line in out_profiles.splitlines():
+            parts = _split_escaped_colon(line)
+            if len(parts) < 3:
+                continue
+            name, conn_type, autoconnect = parts[0], parts[1], parts[2]
+            if conn_type not in {"802-11-wireless", "wifi"}:
+                continue
+            if name.startswith("picam-hotspot-"):
+                continue
+            if autoconnect.strip().lower() != "yes":
+                continue
+            if name not in client_candidates:
+                client_candidates.append(name)
+
+    restored = False
+    for profile in client_candidates:
+        ok_up, _, err_up = _run_nmcli(
+            ["connection", "up", profile, "ifname", device], timeout=25.0
+        )
+        if ok_up:
+            restored = True
+            last_wifi_client_profile = profile
+            break
+        if err_up and err_up.strip():
+            errors.append(f"restore {profile}: {err_up.strip()}")
+
+    time.sleep(0.8)
+    _, still_hotspot = _active_wifi_connection(device)
+    if still_hotspot:
+        _run_nmcli(
+            ["connection", "up", f"picam-hotspot-{device}", "ifname", device],
+            timeout=20.0,
+        )
+        return JSONResponse(
+            {
+                "success": False,
+                "error": "hotspot still active after stop request"
+                + ("; no client restore target" if not client_candidates else "")
+                + (f" | {' | '.join(errors)}" if errors else ""),
+            }
+        )
+
+    return JSONResponse(
+        {
+            "success": bool(restored or client_candidates),
+            "error": "" if not errors else " | ".join(errors),
+        }
+    )
 
 
 @app.get("/api/stream/status")
@@ -2226,21 +2878,29 @@ def stream_status() -> JSONResponse:
     path = str(cfg.get("streamPath", "picam") or "picam").strip().strip("/") or "picam"
     enabled = bool(cfg.get("streamEnabled", False))
     stream_audio = bool(cfg.get("streamAudio", True))
+    stream_mode = str(cfg.get("streamMode", "hw-v2") or "hw-v2")
     audio_enabled = bool(cfg.get("audioEnabled", False))
     audio_status = audio_level_worker.get_status(audio_enabled)
     host = os.environ.get("PICAM_STREAM_HOST", "<pi-ip>")
+    active = stream_publisher.is_active()
+    stream_error = stream_publisher.get_last_error()
+    audio_state = stream_publisher.get_audio_state()
     return JSONResponse(
         {
             "enabled": enabled,
-            "active": enabled,
-            "server": enabled,
+            "active": active,
+            "server": active,
             "audio": stream_audio,
-            "audioLive": bool(
-                enabled and stream_audio and audio_status.get("capturing", False)
-            ),
+            "audioLive": bool(active and audio_state.get("active", False)),
+            "audioRequested": bool(audio_state.get("requested", False)),
+            "audioReason": str(audio_state.get("reason", "")),
+            "mode": stream_mode,
             "path": path,
             "rtspUrl": f"rtsp://{host}:8554/{path}",
             "webrtcUrl": f"http://{host}:8889/{path}",
+            "srtUrl": f"srt://{host}:8890?streamid=read:{path}&latency=120",
+            "rtmpUrl": f"rtmp://{host}:1935/{path}",
+            "error": stream_error,
         }
     )
 
@@ -2252,8 +2912,14 @@ def stream_start() -> JSONResponse:
         next_cfg["streamEnabled"] = True
         normalized = normalize_settings(next_cfg)
         settings_cache.update(normalized)
+        cfg = dict(settings_cache)
+    if bool(cfg.get("streamAudio", True)) and bool(cfg.get("audioEnabled", False)):
+        audio_level_worker.pause()
+    ok, err = stream_publisher.start(cfg)
+    if not ok:
+        _sync_audio_level_worker()
     save_settings(settings_cache)
-    return JSONResponse({"success": True})
+    return JSONResponse({"success": ok, "error": err})
 
 
 @app.post("/api/stream/stop")
@@ -2263,6 +2929,8 @@ def stream_stop() -> JSONResponse:
         next_cfg["streamEnabled"] = False
         normalized = normalize_settings(next_cfg)
         settings_cache.update(normalized)
+    stream_publisher.stop()
+    _sync_audio_level_worker()
     save_settings(settings_cache)
     return JSONResponse({"success": True})
 

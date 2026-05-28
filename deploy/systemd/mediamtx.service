@@ -1,0 +1,15 @@
+[Unit]
+Description=MediaMTX Streaming Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mark
+WorkingDirectory=/home/mark/picam-v3
+ExecStart=/home/mark/picam-v3/mediamtx /home/mark/picam-v3/mediamtx.yml
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -141,3 +141,21 @@ Check clip resolution/fps:
 - What regressed/broke: Wi-Fi scan visibility remains adapter/driver-state dependent while connected; fallback/retry improves discovery but can still vary moment-to-moment on single-radio setups.
 - Validation performed: Frontend builds and backend compile checks passed across iterations; Pi-side `curl` and `nmcli` confirmed working connect flow to alternate SSID (`cabcon`) and improved multi-SSID scan recovery.
 - Next actions: Focus next session on hotspot reliability/end-to-end behavior (start/stop UX, status parity, credential validation, and install-time permission/policy hardening for universal setup).
+
+- Date: 2026-05-22 (hotspot reliability)
+- What changed: Implemented deterministic hotspot profile lifecycle (`picam-hotspot-<iface>`), strengthened hotspot stop with active-profile teardown and client-profile restore attempts, added Wi-Fi scan resiliency (automatic second scan pass + `iw` fallback merge), and improved Network tab messaging to surface backend hotspot errors and transition states.
+- What regressed/broke: Hotspot stop can intentionally remain in AP mode when no valid client profile can be restored (safety behavior to avoid lockout), returning explicit failure text.
+- Validation performed: Pi-side `curl` verified hotspot mode activation (`10.42.0.1`) and successful return to client profile (`netplan-wlan0-cabcon_5G`); repeated scan calls showed multi-SSID recovery after sparse scans.
+- Next actions: Add install-script/policy hardening checklist for `nmcli`/`iw` non-interactive permissions and run 5+ hotspot start/stop cycle stress test with status snapshots.
+
+- Date: 2026-05-27
+- What changed: Added `systemd` unit template (`deploy/systemd/picam.service`) so backend can auto-start at boot; wired backend auto-hotspot boot guard with retry window (multiple attempts over ~2 minutes), refactored hotspot start into shared internal helper, and improved hotspot stop reliability by restoring client profiles while preserving AP fallback safety. Updated Network tab hotspot controls to reflect live mode state (`Start Hotspot` vs `Hotspot Active - Stop`) with clearer AP/client status text.
+- What regressed/broke: Automatic AP->client failback is still manual by design (AP remains active until explicit stop) to avoid unintended operator disconnects.
+- Validation performed: Pi boot/service checks confirmed backend startup under systemd; hotspot start/stop and status parity verified via `curl` and `nmcli` (`PiCam-Test` AP mode -> client restore to `cabcon_5G`).
+- Next actions: Add install-time policy checklist/script for `nmcli`/`iw` non-interactive execution, run 5+ hotspot cycle stress test with status snapshots, and consider explicit UI action for safe AP->client return when known client network is available.
+
+- Date: 2026-05-27 (streaming deep-dive)
+- What changed: Installed and validated MediaMTX under systemd (`deploy/systemd/mediamtx.service`), wired real backend stream publisher lifecycle (start/stop/status with process-based active/error reporting), added stream tuning controls (resolution/fps/bitrate/preset), added `hw-v2` stream mode path with attempted V4L2 M2M video encode and browser-friendly audio codec options, and added OBS-oriented SRT mode (`obs-srt`) with SRT URL exposure in status/UI. Confirmed RTSP publish contains both video and audio streams via `ffprobe` (H264 + Opus/AAC depending mode).
+- What regressed/broke: Audio capture contention caused repeated stream/record conflicts during experimentation. Recording audio was temporarily broken and restored by returning to stable capture path (`audioDevice=plughw:1,0`, `streamAudio=false`) and restarting backend. Live stream with audio remains unstable; video-only stream is stable and visually good.
+- Validation performed: `ffprobe` on recorded clips confirmed recording audio restored (`pcm_f32le` in MKV). MediaMTX service now stable after resolving duplicate process/port conflicts. RTSP/SRT ingest tests in OBS/VLC showed best stability with video-only; enabling stream audio degrades reliability.
+- Next actions: Freeze recording path (no further changes to record audio flow), keep stream video-only as default stable mode, and implement a narrow stream-audio stabilization pass (single-purpose profile + detailed ffmpeg error telemetry) before re-enabling stream audio by default.

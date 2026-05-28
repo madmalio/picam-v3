@@ -1,0 +1,16 @@
+[Unit]
+Description=PiCam V3 Backend
+After=network-online.target NetworkManager.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mark
+WorkingDirectory=/home/mark/picam-v3
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/mark/picam-v3/.venv/bin/python /home/mark/picam-v3/backend_py/run_dev.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

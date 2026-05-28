@@ -39,6 +39,10 @@ const OPTIONS = {
   recordResolution: ['720p', '1080p'],
   codec: ['H.264 (HW)'],
   bitrate: [10, 25, 50, 100],
+  streamFps: [15, 24, 25, 30],
+  streamBitrate: [2000, 4000, 8000, 12000, 16000],
+  streamPreset: ['low-latency', 'balanced', 'quality'],
+  streamMode: ['hw-v2', 'obs-srt', 'obs-srt-branch', 'obs-rtmp'],
   audioGain: [0, 25, 50, 75, 100],
   audioFormat: ['AAC', '32-bit Float'],
   lowCutHz: [80, 100, 120],
@@ -798,6 +802,8 @@ const QuickPicker = ({ activeQuickSetting, settings, setSettings, setActiveQuick
     if (typeof item === 'number' && activeQuickSetting.id === 'kelvin') return `${item}K`;
     if (typeof item === 'number' && activeQuickSetting.id === 'audioGain') return `${item}%`;
     if (typeof item === 'number' && activeQuickSetting.id === 'lowCutHz') return `${item}Hz`;
+    if (typeof item === 'number' && activeQuickSetting.id === 'streamBitrate') return `${item} kbps`;
+    if (activeQuickSetting.id === 'streamPreset') return String(item).replace('-', ' ');
     return String(item);
   };
   const longest = Math.max(0, ...(options || []).map((item) => measureLabel(item).length));
@@ -836,7 +842,7 @@ const QuickPicker = ({ activeQuickSetting, settings, setSettings, setActiveQuick
               }}
               className={cn("px-3 h-9 rounded-lg text-xs font-bold transition-all shrink-0 text-left flex items-center justify-between", settings[activeQuickSetting.id] === val ? "bg-accent-blue text-white shadow-lg shadow-accent-blue/30" : "text-zinc-400 hover:text-white hover:bg-zinc-800")}
             >
-              <span className="min-w-0 truncate" title={String(activeQuickSetting.id === 'overlayQuality' ? formatOverlayQualityLabel(label) : typeof val === 'number' && activeQuickSetting.id === 'bitrate' ? `${val}M` : typeof val === 'number' && activeQuickSetting.id === 'kelvin' ? `${val}K` : typeof val === 'number' && activeQuickSetting.id === 'audioGain' ? `${val}%` : typeof val === 'number' && activeQuickSetting.id === 'lowCutHz' ? `${val}Hz` : label)}>{activeQuickSetting.id === 'overlayQuality' ? formatOverlayQualityLabel(label) : typeof val === 'number' && activeQuickSetting.id === 'bitrate' ? `${val}M` : typeof val === 'number' && activeQuickSetting.id === 'kelvin' ? `${val}K` : typeof val === 'number' && activeQuickSetting.id === 'audioGain' ? `${val}%` : typeof val === 'number' && activeQuickSetting.id === 'lowCutHz' ? `${val}Hz` : label}</span>
+              <span className="min-w-0 truncate" title={String(activeQuickSetting.id === 'overlayQuality' ? formatOverlayQualityLabel(label) : typeof val === 'number' && activeQuickSetting.id === 'bitrate' ? `${val}M` : typeof val === 'number' && activeQuickSetting.id === 'kelvin' ? `${val}K` : typeof val === 'number' && activeQuickSetting.id === 'audioGain' ? `${val}%` : typeof val === 'number' && activeQuickSetting.id === 'lowCutHz' ? `${val}Hz` : typeof val === 'number' && activeQuickSetting.id === 'streamBitrate' ? `${val} kbps` : activeQuickSetting.id === 'streamPreset' ? String(label).replace('-', ' ') : label)}>{activeQuickSetting.id === 'overlayQuality' ? formatOverlayQualityLabel(label) : typeof val === 'number' && activeQuickSetting.id === 'bitrate' ? `${val}M` : typeof val === 'number' && activeQuickSetting.id === 'kelvin' ? `${val}K` : typeof val === 'number' && activeQuickSetting.id === 'audioGain' ? `${val}%` : typeof val === 'number' && activeQuickSetting.id === 'lowCutHz' ? `${val}Hz` : typeof val === 'number' && activeQuickSetting.id === 'streamBitrate' ? `${val} kbps` : activeQuickSetting.id === 'streamPreset' ? String(label).replace('-', ' ') : label}</span>
             </button>
             );
           })}
@@ -870,7 +876,7 @@ const SettingsOverlay = ({
       </div>
       <div className="flex-1 flex overflow-hidden">
         <div className="w-20 md:w-48 border-r border-zinc-900 flex flex-col gap-2 p-2 shrink-0">
-          {[{ id: 'camera', icon: Camera, label: 'Camera' }, { id: 'media', icon: Play, label: 'Media' }, { id: 'recording', icon: Circle, label: 'Record' }, { id: 'audio', icon: Mic2, label: 'Audio' }, { id: 'monitoring', icon: Eye, label: 'Monitor' }, { id: 'network', icon: Wifi, label: 'Network' }, { id: 'system', icon: Cpu, label: 'System' }].map(tab => (
+          {[{ id: 'camera', icon: Camera, label: 'Camera' }, { id: 'media', icon: Play, label: 'Media' }, { id: 'recording', icon: Circle, label: 'Record' }, { id: 'audio', icon: Mic2, label: 'Audio' }, { id: 'monitoring', icon: Eye, label: 'Monitor' }, { id: 'network', icon: Wifi, label: 'Network' }, { id: 'streaming', icon: Activity, label: 'Stream' }, { id: 'system', icon: Cpu, label: 'System' }].map(tab => (
             <button key={tab.id} onClick={() => setActiveTab(tab.id)} className={cn("flex flex-col md:flex-row items-center gap-3 p-3 md:px-4 rounded-xl transition-all", activeTab === tab.id ? "bg-accent-blue text-white shadow-lg shadow-accent-blue/20" : "text-zinc-500 hover:text-zinc-300 hover:bg-zinc-900")}>
               <tab.icon className="w-6 h-6 shrink-0" /><span className="hidden md:block text-sm font-bold uppercase tracking-wider">{tab.label}</span>
             </button>
@@ -1022,9 +1028,17 @@ const SettingsOverlay = ({
                         </div>
                     </div>
                     </div>
-                    <div className="flex gap-3">
-                      <button onClick={onHotspotStart} className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-bold" disabled={wifiLoading || !settings.hotspotSSID || (settings.hotspotPassword || '').length < 8}>Start Hotspot</button>
-                      <button onClick={onHotspotStop} className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white text-sm font-bold" disabled={wifiLoading}>Stop Hotspot</button>
+                    <div className="flex gap-3 items-center">
+                      {wifiStatus?.hotspot ? (
+                        <button onClick={onHotspotStop} className="px-4 py-2 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-sm font-bold" disabled={wifiLoading}>
+                          {wifiLoading ? 'Stopping...' : 'Hotspot Active - Stop'}
+                        </button>
+                      ) : (
+                        <button onClick={onHotspotStart} className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-bold" disabled={wifiLoading || !settings.hotspotSSID || (settings.hotspotPassword || '').length < 8}>
+                          {wifiLoading ? 'Starting...' : 'Start Hotspot'}
+                        </button>
+                      )}
+                      <span className={cn("text-xs font-bold uppercase tracking-widest", wifiStatus?.hotspot ? "text-amber-300" : "text-zinc-500")}>{wifiStatus?.hotspot ? 'AP mode enabled' : 'Client mode'}</span>
                     </div>
                   </div>
 
@@ -1095,6 +1109,36 @@ const SettingsOverlay = ({
                       <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs uppercase font-bold tracking-widest text-zinc-500">Publisher <span className={cn("ml-2", streamStatus?.active ? 'text-emerald-300' : 'text-zinc-300')}>{streamStatus?.active ? 'Live' : 'Stopped'}</span></div>
                       <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs uppercase font-bold tracking-widest text-zinc-500">Audio <span className={cn("ml-2", streamStatus?.audioLive ? 'text-emerald-300' : 'text-amber-300')}>{streamStatus?.audioLive ? 'Live' : 'Video Only'}</span></div>
                     </div>
+                    <div className="space-y-2">
+                      <div className="text-xs uppercase font-bold tracking-widest text-zinc-500">Quick Presets</div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          onClick={() => setSettings((prev) => ({ ...prev, streamPreset: 'low-latency', streamResolution: '720p', streamFps: 30, streamBitrate: 4000 }))}
+                          className="px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border bg-zinc-900 border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                        >
+                          Low Latency
+                        </button>
+                        <button
+                          onClick={() => setSettings((prev) => ({ ...prev, streamPreset: 'balanced', streamResolution: '1080p', streamFps: 30, streamBitrate: 8000 }))}
+                          className="px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border bg-zinc-900 border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                        >
+                          Balanced
+                        </button>
+                        <button
+                          onClick={() => setSettings((prev) => ({ ...prev, streamPreset: 'quality', streamResolution: '1080p', streamFps: 30, streamBitrate: 12000 }))}
+                          className="px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border bg-zinc-900 border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                        >
+                          Best Quality
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <SettingsOption label="Stream Mode" value={String(settings.streamMode || 'hw-v2').toUpperCase()} onClick={() => setActiveQuickSetting({ id: 'streamMode' })} active />
+                      <SettingsOption label="Stream Resolution" value={settings.streamResolution || '1080p'} onClick={() => setActiveQuickSetting({ id: 'streamResolution' })} active />
+                      <SettingsOption label="Stream FPS" value={`${settings.streamFps || 30} fps`} onClick={() => setActiveQuickSetting({ id: 'streamFps' })} active />
+                      <SettingsOption label="Stream Bitrate" value={`${settings.streamBitrate || 8000} kbps`} onClick={() => setActiveQuickSetting({ id: 'streamBitrate' })} active />
+                      <SettingsOption label="Quality Preset" value={String(settings.streamPreset || 'balanced').replace('-', ' ')} onClick={() => setActiveQuickSetting({ id: 'streamPreset' })} active />
+                    </div>
                     <div className="flex items-center justify-between">
                       <div className="text-sm text-zinc-300">Include USB audio in stream</div>
                       <Toggle active={!!settings.streamAudio} onClick={() => updateSetting('streamAudio', !settings.streamAudio)} />
@@ -1104,9 +1148,11 @@ const SettingsOverlay = ({
                       <div className="flex gap-2">
                         <button onClick={() => setStreamProtocol('webrtc')} className={cn("px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border", streamProtocol === 'webrtc' ? "bg-emerald-700/30 border-emerald-500/40 text-emerald-200" : "bg-zinc-900 border-zinc-700 text-zinc-400")}>WebRTC (Low Latency)</button>
                         <button onClick={() => setStreamProtocol('rtsp')} className={cn("px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border", streamProtocol === 'rtsp' ? "bg-accent-blue/30 border-accent-blue/40 text-blue-100" : "bg-zinc-900 border-zinc-700 text-zinc-400")}>RTSP (VLC/OBS)</button>
+                        <button onClick={() => setStreamProtocol('srt')} className={cn("px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border", streamProtocol === 'srt' ? "bg-amber-700/30 border-amber-500/40 text-amber-200" : "bg-zinc-900 border-zinc-700 text-zinc-400")}>SRT (OBS Stable)</button>
+                        <button onClick={() => setStreamProtocol('rtmp')} className={cn("px-3 py-2 rounded-lg text-xs font-bold uppercase tracking-wider border", streamProtocol === 'rtmp' ? "bg-red-700/30 border-red-500/40 text-red-200" : "bg-zinc-900 border-zinc-700 text-zinc-400")}>RTMP (OBS)</button>
                       </div>
                       <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-300 break-all">
-                        {streamProtocol === 'webrtc' ? (streamStatus?.webrtcUrl || 'http://<pi-ip>:8889/picam') : (streamStatus?.rtspUrl || 'rtsp://<pi-ip>:8554/picam')}
+                        {streamProtocol === 'webrtc' ? (streamStatus?.webrtcUrl || 'http://<pi-ip>:8889/picam') : streamProtocol === 'srt' ? (streamStatus?.srtUrl || 'srt://<pi-ip>:8890?streamid=read:picam&latency=120') : streamProtocol === 'rtmp' ? (streamStatus?.rtmpUrl || 'rtmp://<pi-ip>:1935/picam') : (streamStatus?.rtspUrl || 'rtsp://<pi-ip>:8554/picam')}
                       </div>
                     <div className="text-xs text-zinc-500">Use WebRTC on mobile for lowest latency. Use RTSP for VLC/OBS ingest.</div>
                     {!!settings.streamAudio && !streamStatus?.audioLive && streamStatus?.active && (
@@ -1290,7 +1336,7 @@ const App = () => {
   });
 
   const [settings, setSettings] = useState({
-    fps: 24, timecodeMode: 'recordRun', timecodeFrames: 0, shutter: '1/48', shutterMode: '180', iso: 800, wb: 'Daylight', tint: '0', resolution: '1080p', recordResolution: '1080p', codec: 'H.264 (HW)', lut: 'Rec.709', denoise: 'Fast', anamorphic: '1.0x', metering: 'Matrix', flicker: 'Off', bitrate: 25, peaking: false, peakingMono: false, focusZoom: false, zebras: false, falseColor: false, overlayQuality: 'medium', histogram: true, grid: false, kelvin: 5600, audioGain: 50, audioEnabled: false, audioDevice: 'plughw:1,0', audioFormat: 'AAC', lowCut: true, lowCutHz: 100, humFilter: 'Off', humHarmonics: true, container: 'MP4', previewMode: 'control', autoHotspot: true, hotspotSSID: '', hotspotPassword: ''
+    fps: 24, timecodeMode: 'recordRun', timecodeFrames: 0, shutter: '1/48', shutterMode: '180', iso: 800, wb: 'Daylight', tint: '0', resolution: '1080p', recordResolution: '1080p', codec: 'H.264 (HW)', lut: 'Rec.709', denoise: 'Fast', anamorphic: '1.0x', metering: 'Matrix', flicker: 'Off', bitrate: 25, peaking: false, peakingMono: false, focusZoom: false, zebras: false, falseColor: false, overlayQuality: 'medium', histogram: true, grid: false, kelvin: 5600, audioGain: 50, audioEnabled: false, audioDevice: 'plughw:1,0', audioFormat: 'AAC', lowCut: true, lowCutHz: 100, humFilter: 'Off', humHarmonics: true, container: 'MP4', previewMode: 'control', autoHotspot: true, hotspotSSID: '', hotspotPassword: '', streamEnabled: false, streamAudio: true, streamPath: 'picam', streamResolution: '1080p', streamFps: 30, streamBitrate: 8000, streamPreset: 'balanced', streamMode: 'hw-v2'
   });
   const recordRunStartMsRef = useRef(null);
   const recordRunStartFpsRef = useRef(24);
@@ -1489,6 +1535,7 @@ const App = () => {
       return;
     }
     setWifiLoading(true);
+    setWifiMessage('Starting hotspot... your current Wi-Fi session may switch to AP mode.');
     const toastId = toast.loading(`Starting hotspot ${settings.hotspotSSID}...`);
     callBackend('StartHotspot', { ssid: settings.hotspotSSID, password: settings.hotspotPassword })
       .then((res) => {
@@ -1497,25 +1544,36 @@ const App = () => {
           setWifiMessage(`Hotspot active: ${settings.hotspotSSID}`);
           return refreshWifiStatus();
         }
+        const reason = res?.error ? ` ${res.error}` : '';
+        setWifiMessage(`Failed to start hotspot.${reason}`);
+        toast.error(`Failed to start hotspot.${reason}`, { id: toastId });
+      })
+      .catch(() => {
+        setWifiMessage('Failed to start hotspot.');
         toast.error('Failed to start hotspot.', { id: toastId });
       })
-      .catch(() => toast.error('Failed to start hotspot.', { id: toastId }))
       .finally(() => setWifiLoading(false));
   }, [settings.hotspotSSID, settings.hotspotPassword, refreshWifiStatus]);
 
   const stopHotspot = useCallback(() => {
     setWifiLoading(true);
+    setWifiMessage('Stopping hotspot and restoring client Wi-Fi...');
     const toastId = toast.loading('Stopping hotspot...');
     callBackend('StopHotspot')
       .then((res) => {
         if (res && res.success) {
           toast.success('Hotspot stopped.', { id: toastId });
-          setWifiMessage('Hotspot stopped.');
+          setWifiMessage('Hotspot stopped. Attempted client Wi-Fi restore.');
           return refreshWifiStatus();
         }
+        const reason = res?.error ? ` ${res.error}` : '';
+        setWifiMessage(`Failed to stop hotspot.${reason}`);
+        toast.error(`Failed to stop hotspot.${reason}`, { id: toastId });
+      })
+      .catch(() => {
+        setWifiMessage('Failed to stop hotspot.');
         toast.error('Failed to stop hotspot.', { id: toastId });
       })
-      .catch(() => toast.error('Failed to stop hotspot.', { id: toastId }))
       .finally(() => setWifiLoading(false));
   }, [refreshWifiStatus]);
 
